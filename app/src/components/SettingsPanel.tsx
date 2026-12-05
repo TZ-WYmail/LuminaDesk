@@ -140,10 +140,14 @@ export function SettingsPanel({
             </div>
             <div className="settings-toggle-row">
               <div>
-                <b>鼠标穿透快捷键</b>
-                <span>专注中按 Alt + Shift + G</span>
+                <b>专注时收起为悬浮胶囊</b>
+                <span>窗口缩至 430×170 并置顶，可拖拽</span>
               </div>
-              <span className="settings-kbd">⌥ ⇧ G</span>
+              <Toggle
+                checked={settings.compactFocus}
+                onChange={(compactFocus) => onChange({ compactFocus })}
+                label="专注时收起为悬浮胶囊"
+              />
             </div>
           </section>
 

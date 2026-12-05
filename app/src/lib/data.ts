@@ -67,6 +67,7 @@ export const DEFAULT_SETTINGS: Settings = {
   accent: "glacier",
   autoSnap: true,
   lowPower: true,
+  compactFocus: true,
   timelapse: true,
   posture: true,
 };

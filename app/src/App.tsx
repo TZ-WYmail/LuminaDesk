@@ -86,12 +86,25 @@ export default function App() {
   const toastTimer = useRef<number | undefined>(undefined);
 
   const days = useMemo(() => mergeSessions(baseDays, added), [baseDays, added]);
+  const isCompact =
+    desktopShell && view === "focus" && settings.compactFocus;
 
   const showToast = useCallback((message: string) => {
     setToast({ id: Date.now(), message });
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 3000);
   }, []);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("compact-mode", isCompact);
+    return () => document.documentElement.classList.remove("compact-mode");
+  }, [isCompact]);
+
+  useEffect(() => {
+    if (!desktopShell) return;
+    if (isCompact) window.luminaDesktop?.enterCompact();
+    else window.luminaDesktop?.exitCompact();
+  }, [desktopShell, isCompact]);
 
   useEffect(() => {
     window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -126,14 +139,14 @@ export default function App() {
   useEffect(() => {
     if (!desktopShell) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "F2") {
+      if (event.key === "F2" && !isCompact) {
         event.preventDefault();
         setQaOpen((previous) => !previous);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [isCompact]);
 
   useEffect(
     () => () => {
@@ -144,6 +157,7 @@ export default function App() {
 
   const handleFinish: OnFinish = useCallback(
     ({ elapsedSeconds, plannedSeconds, scene }) => {
+      window.luminaDesktop?.exitCompact();
       const nextRecap = createLiveRecap(elapsedSeconds, plannedSeconds, scene);
       setRecap(nextRecap);
       setAdded((previous) => [
@@ -158,10 +172,12 @@ export default function App() {
   const startFocus = useCallback(() => {
     setSettingsOpen(false);
     setRecap(null);
+    if (settings.compactFocus) window.luminaDesktop?.enterCompact();
     setView("focus");
-  }, []);
+  }, [settings.compactFocus]);
 
   const cancelFocus = useCallback(() => {
+    window.luminaDesktop?.exitCompact();
     setView("dashboard");
     showToast("已放弃本轮 · 没有写入学习记录");
   }, [showToast]);
@@ -223,7 +239,7 @@ export default function App() {
     <div
       className={`app app--${view} ${still ? "is-still" : ""} ${
         desktopShell ? "is-desktop" : ""
-      }`}
+      } ${isCompact ? "is-compact" : ""}`}
     >
       {desktopShell && (
         <DesktopTitleBar qaOpen={qaOpen} onOpenQa={() => setQaOpen(true)} />
@@ -273,6 +289,7 @@ export default function App() {
       {view === "focus" && (
         <FocusView
           config={config}
+          compact={isCompact}
           autoSnap={settings.autoSnap}
           onFinish={handleFinish}
           onCancel={cancelFocus}

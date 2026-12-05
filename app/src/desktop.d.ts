@@ -12,6 +12,12 @@ declare global {
       dragStart: (x: number, y: number) => void;
       dragMove: (x: number, y: number) => void;
       dragEnd: () => void;
+      enterCompact: () => void;
+      exitCompact: () => void;
+      setCompactExpanded: (expanded: boolean) => void;
+      setClickThrough: (active: boolean) => void;
+      onGhostToggle: (callback: () => void) => void;
+      offGhostToggle: () => void;
       copyText: (text: string) => Promise<boolean>;
     };
   }

@@ -40,6 +40,7 @@ export interface Settings {
   accent: AccentId;
   autoSnap: boolean;
   lowPower: boolean;
+  compactFocus: boolean;
   timelapse: boolean;
   posture: boolean;
 }

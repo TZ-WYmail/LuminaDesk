@@ -4507,3 +4507,63 @@ input[type="range"]::-moz-range-thumb {
   outline: 2px solid rgba(var(--accent-rgb), 0.6);
   outline-offset: 1px;
 }
+
+/* ------------------------------------------------------------------ */
+/* Compact focus capsule window                                        */
+/* ------------------------------------------------------------------ */
+
+html.compact-mode,
+html.compact-mode body,
+html.compact-mode #root {
+  background: transparent !important;
+  overflow: hidden;
+}
+
+.app.is-compact {
+  background: transparent;
+}
+
+.app.is-compact .app-titlebar,
+.app.is-compact .wallpaper,
+.app.is-compact .wallpaper-grain,
+.app.is-compact .desktop-meta,
+.app.is-compact .focus-scene,
+.app.is-compact .focus-dim,
+.app.is-compact .focus-chrome,
+.app.is-compact .pause-badge,
+.app.is-compact .toast {
+  display: none !important;
+}
+
+.app.is-compact .stage,
+.app.is-compact .focus-view {
+  background: transparent;
+}
+
+.app.is-compact .focus-view {
+  top: 0;
+}
+
+.app.is-compact .capsule-wrap {
+  right: 18px;
+  bottom: 14px;
+}
+
+.app.is-compact .capsule-label {
+  width: 382px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(5, 16, 21, 0.66);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: rgba(230, 244, 247, 0.6);
+}
+
+.app.is-compact .capsule {
+  width: 382px;
+}
+
+.app.is-compact .capsule-wrap.is-ghost {
+  opacity: 0.55;
+}

@@ -17,12 +17,14 @@ const clamp = (value: number, min: number, max: number) =>
 
 export function FocusView({
   config,
+  compact,
   autoSnap,
   onFinish,
   onCancel,
   onToast,
 }: {
   config: FocusConfig;
+  compact: boolean;
   autoSnap: boolean;
   onFinish: OnFinish;
   onCancel: () => void;
@@ -50,6 +52,7 @@ export function FocusView({
     ),
   }));
   const finishedRef = useRef(false);
+  const lastGhostToggleRef = useRef(0);
   const capsuleRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{
     dx: number;
@@ -148,6 +151,9 @@ export function FocusView({
   }, [config.scene, paused, snoozed]);
 
   const toggleGhost = useCallback(() => {
+    const now = Date.now();
+    if (now - lastGhostToggleRef.current < 260) return;
+    lastGhostToggleRef.current = now;
     const next = !ghost;
     setGhost(next);
     onToast(
@@ -156,6 +162,53 @@ export function FocusView({
         : "鼠标穿透已关闭，胶囊恢复可交互",
     );
   }, [ghost, onToast]);
+
+  useEffect(() => {
+    if (!compact) return;
+    const api = window.luminaDesktop;
+    if (!api) return;
+    if (ghost) {
+      api.setClickThrough(true);
+      return () => api.setClickThrough(false);
+    }
+
+    // The compact window is larger than the visible capsule so alerts can
+    // expand into it. Forward mouse moves, and only capture clicks when the
+    // pointer is actually over a visible control.
+    let inside = false;
+    const onMove = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      const over = Boolean(
+        target?.closest(
+          ".capsule, .capsule-label, .capsule-toast, .drift-bubble",
+        ),
+      );
+      if (over !== inside) {
+        inside = over;
+        api.setClickThrough(!over);
+      }
+    };
+    api.setClickThrough(true);
+    window.addEventListener("mousemove", onMove, true);
+    return () => {
+      window.removeEventListener("mousemove", onMove, true);
+      api.setClickThrough(false);
+    };
+  }, [compact, ghost]);
+
+  useEffect(() => {
+    if (!compact) return;
+    window.luminaDesktop?.onGhostToggle(toggleGhost);
+    return () => window.luminaDesktop?.offGhostToggle();
+  }, [compact, toggleGhost]);
+
+  useEffect(() => {
+    if (!compact) return;
+    window.luminaDesktop?.setCompactExpanded(
+      postureAlert || (drift && !ghost),
+    );
+    return () => window.luminaDesktop?.setCompactExpanded(false);
+  }, [compact, drift, ghost, postureAlert]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -182,6 +235,13 @@ export function FocusView({
     if ((event.target as HTMLElement).closest("button")) return;
     const element = capsuleRef.current;
     if (!element) return;
+    if (compact) {
+      event.preventDefault();
+      window.luminaDesktop?.dragStart(event.screenX, event.screenY);
+      setDragging(true);
+      element.setPointerCapture(event.pointerId);
+      return;
+    }
     const rect = element.getBoundingClientRect();
     dragRef.current = {
       dx: event.clientX - rect.left,
@@ -196,6 +256,10 @@ export function FocusView({
   };
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (compact) {
+      if (dragging) window.luminaDesktop?.dragMove(event.screenX, event.screenY);
+      return;
+    }
     const drag = dragRef.current;
     if (!drag) return;
     const nextX = clamp(
@@ -218,6 +282,12 @@ export function FocusView({
   };
 
   const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (compact) {
+      window.luminaDesktop?.dragEnd();
+      setDragging(false);
+      capsuleRef.current?.releasePointerCapture(event.pointerId);
+      return;
+    }
     const drag = dragRef.current;
     setDragging(false);
     dragRef.current = null;
@@ -313,7 +383,9 @@ export function FocusView({
             <i className="rec-dot" />
             {scene.name} · 本地记录中
           </span>
-          <span>{paused ? "已暂停" : "拖动可贴边"}</span>
+          <span>
+            {ghost ? "穿透中 · ⌥⇧G 关闭" : paused ? "已暂停" : "拖动可贴边"}
+          </span>
         </div>
 
         <div

@@ -1,18 +1,138 @@
-const { app, BrowserWindow, Menu, ipcMain, clipboard, shell } = require("electron");
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  ipcMain,
+  clipboard,
+  shell,
+  screen,
+  globalShortcut,
+  Tray,
+  nativeImage,
+} = require("electron");
 const path = require("node:path");
+const fs = require("node:fs");
 
 let mainWindow = null;
+let tray = null;
 let dragState = null;
+let compactState = null;
+let isCompact = false;
+let saveStateTimer = null;
+
+const COMPACT_WIDTH = 430;
+const COMPACT_HEIGHT = 172;
+const COMPACT_EXPANDED_HEIGHT = 336;
+
+function windowStatePath() {
+  return path.join(app.getPath("userData"), "window-state.json");
+}
+
+function loadWindowState() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(windowStatePath(), "utf8"));
+    if (!parsed?.bounds) return null;
+    const bounds = parsed.bounds;
+    if (
+      ![bounds.x, bounds.y, bounds.width, bounds.height].every((n) =>
+        Number.isFinite(n),
+      )
+    ) {
+      return null;
+    }
+    return {
+      bounds: {
+        x: Math.round(bounds.x),
+        y: Math.round(bounds.y),
+        width: Math.max(980, Math.round(bounds.width)),
+        height: Math.max(720, Math.round(bounds.height)),
+      },
+      maximized: Boolean(parsed.maximized),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveWindowState() {
+  if (!mainWindow) return;
+  try {
+    const bounds =
+      isCompact && compactState
+        ? compactState.bounds
+        : mainWindow.isMaximized()
+          ? mainWindow.getNormalBounds()
+          : mainWindow.getBounds();
+    const payload = JSON.stringify({
+      bounds,
+      maximized: !isCompact && mainWindow.isMaximized(),
+    });
+    fs.mkdirSync(path.dirname(windowStatePath()), { recursive: true });
+    fs.writeFileSync(windowStatePath(), payload, "utf8");
+  } catch (error) {
+    console.warn("Unable to save window state:", error.message);
+  }
+}
+
+function scheduleSaveWindowState() {
+  if (isCompact) return;
+  if (saveStateTimer) clearTimeout(saveStateTimer);
+  saveStateTimer = setTimeout(() => {
+    saveStateTimer = null;
+    saveWindowState();
+  }, 350);
+}
+
+function showMainWindow() {
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function createTray() {
+  try {
+    const image = nativeImage.createFromPath(
+      path.join(__dirname, "assets", "tray.png"),
+    );
+    tray = new Tray(image);
+    tray.setToolTip("澄镜专注 · LuminaDesk");
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: "显示澄镜专注", click: showMainWindow },
+        { label: "隐藏窗口", click: () => mainWindow?.hide() },
+        { type: "separator" },
+        { label: "退出", click: () => app.quit() },
+      ]),
+    );
+    tray.on("click", showMainWindow);
+  } catch (error) {
+    // GNOME without an AppIndicator extension has no tray host.
+    console.warn("Tray unavailable:", error.message);
+    tray = null;
+  }
+}
 
 function createWindow() {
+  const saved = loadWindowState();
+  const area = screen.getPrimaryDisplay().workArea;
+  const width = saved?.bounds.width ?? 1120;
+  const height = saved?.bounds.height ?? 860;
+  const x = saved?.bounds.x ?? Math.round(area.x + (area.width - width) / 2);
+  const y = saved?.bounds.y ?? Math.round(area.y + (area.height - height) / 2);
+
   mainWindow = new BrowserWindow({
-    width: 1120,
-    height: 860,
+    x,
+    y,
+    width,
+    height,
     minWidth: 980,
     minHeight: 720,
     show: false,
     frame: false,
-    backgroundColor: "#06121a",
+    transparent: true,
+    backgroundColor: "#00000000",
+    hasShadow: true,
     title: "澄镜专注 · LuminaDesk",
     icon: path.join(__dirname, "assets", "icon.png"),
     webPreferences: {
@@ -31,9 +151,14 @@ function createWindow() {
   });
 
   mainWindow.once("ready-to-show", () => {
+    if (saved?.maximized) mainWindow.maximize();
     mainWindow.show();
     mainWindow.focus();
   });
+
+  mainWindow.on("move", scheduleSaveWindowState);
+  mainWindow.on("resize", scheduleSaveWindowState);
+  mainWindow.on("close", saveWindowState);
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("https://") || url.startsWith("http://")) {
@@ -47,12 +172,21 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(() => {
-  createWindow();
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", showMainWindow);
+  app.whenReady().then(() => {
+    createWindow();
+    createTray();
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      else showMainWindow();
+    });
   });
-});
+}
+
+app.on("before-quit", saveWindowState);
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
@@ -70,13 +204,112 @@ ipcMain.on("window:drag-start", (_event, point) => {
 
 ipcMain.on("window:drag-move", (_event, point) => {
   if (!mainWindow || !dragState) return;
-  const nx = Math.round(dragState.wx + Number(point.x) - dragState.x);
-  const ny = Math.round(dragState.wy + Number(point.y) - dragState.y);
+  let nx = Math.round(dragState.wx + Number(point.x) - dragState.x);
+  let ny = Math.round(dragState.wy + Number(point.y) - dragState.y);
+  if (isCompact) {
+    const bounds = mainWindow.getBounds();
+    const area = screen.getDisplayNearestPoint({ x: nx, y: ny }).workArea;
+    nx = Math.min(Math.max(nx, area.x), area.x + area.width - bounds.width);
+    ny = Math.min(Math.max(ny, area.y), area.y + area.height - bounds.height);
+  }
   mainWindow.setPosition(nx, ny);
 });
 
 ipcMain.on("window:drag-end", () => {
   dragState = null;
+  if (!mainWindow || !isCompact) return;
+  const bounds = mainWindow.getBounds();
+  const area = screen.getDisplayMatching(bounds).workArea;
+  let x = bounds.x;
+  let y = bounds.y;
+  if (x < area.x + 18) x = area.x;
+  else if (x + bounds.width > area.x + area.width - 18) {
+    x = area.x + area.width - bounds.width;
+  }
+  if (y < area.y + 18) y = area.y;
+  else if (y + bounds.height > area.y + area.height - 18) {
+    y = area.y + area.height - bounds.height;
+  }
+  if (x !== bounds.x || y !== bounds.y) mainWindow.setPosition(x, y);
+});
+
+function enterCompact() {
+  if (!mainWindow || isCompact) return;
+  const bounds = mainWindow.getBounds();
+  compactState = {
+    bounds,
+    maximized: mainWindow.isMaximized(),
+    alwaysOnTop: mainWindow.isAlwaysOnTop(),
+  };
+  if (compactState.maximized) mainWindow.unmaximize();
+  isCompact = true;
+  mainWindow.setMinimumSize(380, 150);
+  mainWindow.setResizable(false);
+  mainWindow.setSkipTaskbar(true);
+  mainWindow.setAlwaysOnTop(true, "floating");
+  try {
+    mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  } catch {
+    /* not supported on every Linux WM */
+  }
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const area = display.workArea;
+  mainWindow.setBounds({
+    x: area.x + area.width - COMPACT_WIDTH - 22,
+    y: area.y + area.height - COMPACT_HEIGHT - 22,
+    width: COMPACT_WIDTH,
+    height: COMPACT_HEIGHT,
+  });
+  try {
+    globalShortcut.register("Alt+Shift+G", () => {
+      mainWindow?.webContents.send("ghost:toggle");
+    });
+  } catch {
+    /* registration may fail if another app owns it */
+  }
+}
+
+function exitCompact() {
+  if (!mainWindow || !isCompact) return;
+  isCompact = false;
+  mainWindow.setIgnoreMouseEvents(false);
+  try {
+    mainWindow.setVisibleOnAllWorkspaces(false);
+  } catch {
+    /* ignore */
+  }
+  globalShortcut.unregister("Alt+Shift+G");
+  mainWindow.setResizable(true);
+  mainWindow.setMinimumSize(980, 720);
+  mainWindow.setSkipTaskbar(false);
+  mainWindow.setAlwaysOnTop(Boolean(compactState?.alwaysOnTop));
+  if (compactState?.bounds) mainWindow.setBounds(compactState.bounds);
+  if (compactState?.maximized) mainWindow.maximize();
+  compactState = null;
+  scheduleSaveWindowState();
+}
+
+function setCompactExpanded(expanded) {
+  if (!mainWindow || !isCompact) return;
+  const bounds = mainWindow.getBounds();
+  const height = expanded ? COMPACT_EXPANDED_HEIGHT : COMPACT_HEIGHT;
+  const bottom = bounds.y + bounds.height;
+  mainWindow.setBounds({
+    x: bounds.x,
+    y: bottom - height,
+    width: COMPACT_WIDTH,
+    height,
+  });
+}
+
+ipcMain.on("window:compact-start", () => enterCompact());
+ipcMain.on("window:compact-end", () => exitCompact());
+ipcMain.on("window:compact-expand", (_event, expanded) =>
+  setCompactExpanded(Boolean(expanded)),
+);
+ipcMain.on("window:set-click-through", (_event, active) => {
+  if (!mainWindow || !isCompact) return;
+  mainWindow.setIgnoreMouseEvents(Boolean(active), { forward: true });
 });
 
 ipcMain.handle("window:toggle-pin", () => {
