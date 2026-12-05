@@ -16,6 +16,7 @@ export function installTauriBridge() {
   window.luminaDesktop = {
     isDesktop: true,
     platform: "linux",
+    supportsAutoClickThrough: false,
     minimize: () => fire("window_minimize"),
     close: () => fire("window_close"),
     togglePin: () => invoke("window_toggle_pin") as Promise<boolean>,

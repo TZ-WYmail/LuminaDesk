@@ -2,7 +2,7 @@
 
 > 状态：**可运行迁移版**（2026-12-05）  
 > 主产物：`src-tauri/target/release/bundle/deb/LuminaDesk_1.1.0_amd64.deb`  
-> 包大小：**5.08 MiB**（安装后约 **12.9 MB**）  
+> 包大小：**5.09 MiB**（安装后约 **12.9 MB**）  
 > 运行库：系统 WebKitGTK 4.1
 
 ---
@@ -30,7 +30,7 @@ Tauri 2.13 核已经跑通，正式版的核心闭环已从 Electron 主进程�
 src-tauri/target/release/
 ├── luminadesk                         # 13 MB，已 strip
 └── bundle/
-    ├── deb/LuminaDesk_1.1.0_amd64.deb # 5.08 MiB，推荐
+    ├── deb/LuminaDesk_1.1.0_amd64.deb # 5.09 MiB，推荐
     └── appimage/LuminaDesk_1.1.0_amd64.AppImage # 87 MiB
 ```
 
@@ -54,7 +54,8 @@ luminadesk
 | 真实键鼠 | ✅ 注入 6 键 → KPM 6 |
 | SQLite | ✅ 会话写入与重启读取；与 Electron 共用 |
 | 胶囊 | ✅ 860×344 物理（430×172 逻辑） |
-| 胶囊恢复 | ✅ 结束会话恢复 2240×1868 物理 |
+| 胶囊恢复 | ✅ 结束会话恢复原始窗口尺寸/位置 |
+| 窗口状态 | ✅ 移动/缩放后关闭，重启恢复 |
 | 崩溃恢复 | ✅ 启动提示 15 分钟快照，可合并/丢弃 |
 | 单实例 | ✅ 第二次启动只保留一个进程 |
 | 关闭 | ✅ 窗口关闭退出 |
@@ -86,9 +87,9 @@ src-tauri/
 
 | 能力 | Electron 1.1 | Tauri 1.1 |
 | --- | --- | --- |
-| 下载包 | 112 MB AppImage | **5.08 MB deb** |
+| 下载包 | 112 MB AppImage | **5.09 MB deb** |
 | 安装后 | 约 112 MB | **约 12.9 MB** |
-| 窗口位置记忆 | ✅ | ⛔ 待补 |
+| 窗口位置记忆 | ✅ | ✅ |
 | 托盘 | ✅ | ✅（libayatana） |
 | 全局快捷键 | ✅ | ✅（已注册） |
 | 点击穿透 | ✅ | 命令已接，待鼠标实机回归 |
@@ -124,8 +125,6 @@ cargo run
 
 ## 7. 待补
 
-1. 窗口位置/尺寸跨重启记忆。
-2. `set_ignore_cursor_events` 与真实鼠标的实机回归。
-3. 托盘菜单交互回归（当前 libayatana 可用但有 deprecation warning）。
-4. 托盘常驻时关闭窗口应隐藏而非退出。
-5. AppImage 依赖打包压缩（当前 87MB）。
+1. `set_ignore_cursor_events` 与真实鼠标的实机回归。
+2. 托盘菜单交互回归（当前 libayatana 可用但有 deprecation warning）。
+3. AppImage 依赖打包压缩（当前 87MB）。

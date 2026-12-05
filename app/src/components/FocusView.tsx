@@ -307,6 +307,11 @@ export function FocusView({
       return () => api.setClickThrough(false);
     }
 
+    // Tauri's ignore-cursor-events does not forward pointer moves, so the
+    // hit-test loop below cannot re-enable input. Keep the compact window
+    // interactive and expose full click-through through Alt+Shift+G.
+    if (api.supportsAutoClickThrough === false) return;
+
     // The compact window is larger than the visible capsule so alerts can
     // expand into it. Forward mouse moves, and only capture clicks when the
     // pointer is actually over a visible control.

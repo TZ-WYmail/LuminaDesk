@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
@@ -68,12 +68,22 @@ struct CompactState {
     on_top: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WindowLayout {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
 struct AppState {
     telemetry: Mutex<Telemetry>,
     store: Mutex<Option<Connection>>,
     meta: Mutex<Option<SessionMeta>>,
     drag: Mutex<Option<DragState>>,
     compact: Mutex<Option<CompactState>>,
+    last_state_save: Mutex<Option<Instant>>,
     hook_started: AtomicBool,
     data_dir: PathBuf,
 }
@@ -93,6 +103,70 @@ fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
+}
+
+fn window_layout_path(state: &AppState) -> PathBuf {
+    state.data_dir.join("window-state-tauri.json")
+}
+
+fn save_current_window_state(app: &tauri::AppHandle, state: &AppState, force: bool) {
+    if state.compact.lock().unwrap().is_some() {
+        return;
+    }
+    if !force {
+        let mut last = state.last_state_save.lock().unwrap();
+        if let Some(at) = *last {
+            if at.elapsed() < Duration::from_millis(350) {
+                return;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+    let Ok(window) = main_window(app) else {
+        return;
+    };
+    let position = window
+        .inner_position()
+        .or_else(|_| window.outer_position())
+        .unwrap_or(PhysicalPosition::new(0, 0));
+    let size = window
+        .inner_size()
+        .or_else(|_| window.outer_size())
+        .unwrap_or(PhysicalSize::new(1120, 860));
+    if size.width < 640 || size.height < 480 {
+        return;
+    }
+    let layout = WindowLayout {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+        maximized: window.is_maximized().unwrap_or(false),
+    };
+    if let Ok(payload) = serde_json::to_string(&layout) {
+        let _ = fs::write(window_layout_path(state), payload);
+    }
+}
+
+fn restore_window_state(window: &WebviewWindow, state: &AppState) {
+    let Ok(text) = fs::read_to_string(window_layout_path(state)) else {
+        return;
+    };
+    let Ok(layout) = serde_json::from_str::<WindowLayout>(&text) else {
+        return;
+    };
+    if layout.width < 640 || layout.height < 480 || layout.width > 5000 || layout.height > 3500 {
+        return;
+    }
+    let window = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = window.set_size(PhysicalSize::new(layout.width, layout.height));
+        let _ = window.set_position(PhysicalPosition::new(layout.x, layout.y));
+        if layout.maximized {
+            let _ = window.maximize();
+        }
+    });
 }
 
 fn main_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
@@ -233,7 +307,7 @@ fn window_toggle_maximize(app: tauri::AppHandle) -> Result<bool, String> {
 #[tauri::command]
 fn window_drag_start(app: tauri::AppHandle, state: State<AppState>, x: f64, y: f64) -> Result<(), String> {
     let window = main_window(&app)?;
-    let position = window.outer_position().map_err(|error| error.to_string())?;
+    let position = window.inner_position().map_err(|error| error.to_string())?;
     let scale = window.scale_factor().map_err(|error| error.to_string())?;
     *state.drag.lock().unwrap() = Some(DragState {
         start_x: x,
@@ -266,8 +340,8 @@ fn window_drag_end(app: tauri::AppHandle, state: State<AppState>) -> Result<(), 
         return Ok(());
     };
     let scale = monitor.scale_factor();
-    let position = window.outer_position().map_err(|error| error.to_string())?;
-    let size = window.outer_size().map_err(|error| error.to_string())?;
+    let position = window.inner_position().map_err(|error| error.to_string())?;
+    let size = window.inner_size().map_err(|error| error.to_string())?;
     let margin = (24.0 * scale) as i32;
     let left = monitor.position().x;
     let top = monitor.position().y;
@@ -296,8 +370,9 @@ fn enter_compact(app: tauri::AppHandle, state: State<AppState>) -> Result<(), St
     if state.compact.lock().unwrap().is_some() {
         return Ok(());
     }
-    let position = window.outer_position().map_err(|error| error.to_string())?;
-    let size = window.outer_size().map_err(|error| error.to_string())?;
+    save_current_window_state(&app, &state, true);
+    let position = window.inner_position().map_err(|error| error.to_string())?;
+    let size = window.inner_size().map_err(|error| error.to_string())?;
     let on_top = window.is_always_on_top().map_err(|error| error.to_string())?;
     *state.compact.lock().unwrap() = Some(CompactState {
         position,
@@ -357,12 +432,18 @@ fn exit_compact(app: tauri::AppHandle, state: State<AppState>) -> Result<(), Str
         .set_position(compact.position)
         .map_err(|error| error.to_string())?;
     let resize_window = window.clone();
+    let resize_app = app.clone();
     let size = PhysicalSize::new(compact.size.width, compact.size.height);
     let position = compact.position;
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(180));
-        let _ = resize_window.set_size(size);
-        let _ = resize_window.set_position(position);
+        for delay in [180u64, 600, 1200] {
+            std::thread::sleep(Duration::from_millis(delay));
+            let _ = resize_window.set_size(size);
+            let _ = resize_window.set_position(position);
+        }
+        if let Some(state) = resize_app.try_state::<AppState>() {
+            save_current_window_state(&resize_app, &state, true);
+        }
     });
     Ok(())
 }
@@ -371,8 +452,8 @@ fn exit_compact(app: tauri::AppHandle, state: State<AppState>) -> Result<(), Str
 fn set_compact_expanded(app: tauri::AppHandle, expanded: bool) -> Result<(), String> {
     let window = main_window(&app)?;
     let scale = window.scale_factor().map_err(|error| error.to_string())?;
-    let position = window.outer_position().map_err(|error| error.to_string())?;
-    let size = window.outer_size().map_err(|error| error.to_string())?;
+    let position = window.inner_position().map_err(|error| error.to_string())?;
+    let size = window.inner_size().map_err(|error| error.to_string())?;
     let height = if expanded { 336.0 } else { 172.0 };
     let new_height = (height * scale) as i32;
     window
@@ -499,9 +580,14 @@ fn main() {
                 meta: Mutex::new(None),
                 drag: Mutex::new(None),
                 compact: Mutex::new(None),
+                last_state_save: Mutex::new(None),
                 hook_started: AtomicBool::new(false),
                 data_dir,
             });
+            if let Some(window) = app.get_webview_window("main") {
+                let state = app.state::<AppState>();
+                restore_window_state(&window, &state);
+            }
             if let Err(error) = app.global_shortcut().register("Alt+Shift+G") {
                 eprintln!("global shortcut registration failed: {error}");
             }
@@ -530,7 +616,13 @@ fn main() {
                             let _ = window.hide();
                         }
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            save_current_window_state(app, &state, true);
+                            write_recovery(&state);
+                        }
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .build(app)?;
@@ -540,11 +632,25 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                let app = window.app_handle();
-                if let Some(state) = app.try_state::<AppState>() {
-                    write_recovery(&state);
+            let app = window.app_handle();
+            match event {
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        save_current_window_state(app, &state, false);
+                    }
                 }
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        save_current_window_state(app, &state, true);
+                        if state.telemetry.lock().unwrap().active() {
+                            write_recovery(&state);
+                        } else {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![

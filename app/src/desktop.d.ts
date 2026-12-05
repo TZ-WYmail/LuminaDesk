@@ -5,6 +5,7 @@ declare global {
     luminaDesktop?: {
       isDesktop: boolean;
       platform: string;
+      supportsAutoClickThrough?: boolean;
       minimize: () => void;
       close: () => void;
       togglePin: () => Promise<boolean>;

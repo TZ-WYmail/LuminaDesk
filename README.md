@@ -1,7 +1,7 @@
 # 澄镜专注 · LuminaDesk
 
 > **MVP 1.1 · Tauri 原生迁移版**  
-> 真实键鼠遥测 · 本地 SQLite · 崩溃恢复 · Linux deb **5.08MB**
+> 真实键鼠遥测 · 本地 SQLite · 崩溃恢复 · Linux deb **5.09MB**
 
 ![正式版首屏（空库）](design/screenshots/dashboard-prod.webp)
 
@@ -11,7 +11,7 @@
 
 | 版本 | 形态 | 说明 |
 | --- | --- | --- |
-| **Tauri 1.1（推荐）** | `.deb` 5.08MB / 安装后 12.9MB | Rust + 系统 WebKitGTK；满足 < 15MB 目标 |
+| **Tauri 1.1（推荐）** | `.deb` 5.09MB / 安装后 12.9MB | Rust + 系统 WebKitGTK；满足 < 15MB 目标 |
 | **Electron 1.1（回退）** | AppImage 112MB | 功能最完整；窗口状态记忆已验证 |
 
 Tauri 版已安装到本机，应用菜单显示 **「澄镜专注」**。迁移细节见 [`docs/TAURI_MIGRATION.md`](docs/TAURI_MIGRATION.md)。
@@ -33,8 +33,8 @@ Tauri 版已安装到本机，应用菜单显示 **「澄镜专注」**。迁移
 | 崩溃恢复（30 秒快照） | ✅ | ✅ | 重启合并/丢弃 |
 | 真实掉频提醒 | ✅ | ✅ | 前 5 分钟基线 / 近 3 分钟窗口 |
 | 托盘 / 单实例 | ✅ | ✅ | Tauri 用 libayatana |
-| 窗口位置记忆 | ⛔ 待补 | ✅ | Tauri 迁移遗留项 |
-| 点击穿透 | 已接命令，待实机回归 | ✅ | X11 |
+| 窗口位置记忆 | ✅ | ✅ | 重启恢复窗口尺寸/位置 |
+| 点击穿透 | ✅ 全穿透 / 紧凑窗口默认可交互 | ✅ 自动命中 | `Alt+Shift+G` |
 | 延时摄影 / 坐姿 | ⛔ | ⛔ | V1.5 |
 | 云端 AI / 同步 | ⛔ | ⛔ | V2.0 |
 
@@ -53,7 +53,7 @@ luminadesk
 安装包：
 
 ```text
-src-tauri/target/release/bundle/deb/LuminaDesk_1.1.0_amd64.deb   5.08MB
+src-tauri/target/release/bundle/deb/LuminaDesk_1.1.0_amd64.deb   5.09MB
 ```
 
 ```bash
@@ -124,8 +124,8 @@ pnpm dist:linux
 
 ## 已知边界
 
-- Tauri 版尚未做窗口位置跨重启记忆；Electron 版已有。
-- 鼠标点击的自动化回归通过辅助功能完成；X11 合成鼠标注入在 Electron/Tauri 均未触发，物理鼠标与点击穿透需实机确认（测试环境限制，不是 Tauri 特有）。
+- Tauri 紧凑窗口默认保持可交互；由于 Tauri 的 ignore-cursor-events 不转发鼠标移动，自动命中测试改为 `Alt+Shift+G` 全穿透。
+- 鼠标点击的自动化回归通过辅助功能完成；X11 合成鼠标注入在 Electron/Tauri 均未触发，物理鼠标需实机确认（测试环境限制）。
 - Tauri 托盘使用已弃用的 libayatana，功能可用但有 warning。
 - Tauri AppImage 为 87MB；Linux 推荐 `.deb`，依赖系统 WebKitGTK。
 - 延时摄影、坐姿、云端 AI、同步/小程序仍未实现。

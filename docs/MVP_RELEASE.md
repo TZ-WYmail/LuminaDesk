@@ -2,7 +2,7 @@
 
 > 版本：`1.1.0-mvp`  
 > 形态：Tauri 1.1 迁移版（推荐）+ Electron 1.1 回退版  
-> 产物：`src-tauri/target/release/bundle/deb/LuminaDesk_1.1.0_amd64.deb`（5.08MB）  
+> 产物：`src-tauri/target/release/bundle/deb/LuminaDesk_1.1.0_amd64.deb`（5.09MB）  
 > 回退产物：`desktop/release/LuminaDesk-1.1.0-x86_64.AppImage`（约 112MB）  
 > 日期：2026-12-05
 
@@ -86,8 +86,8 @@ pnpm build
 
 | PRD | MVP 1.1 | 原因 |
 | --- | --- | --- |
-| Tauri 2.0 + Rust | Tauri 1.1 + Electron 回退 | Tauri 核已落地：5.08MB deb、12.9MB 安装后；窗口状态记忆待补 |
-| 安装包 < 15MB | deb 5.08MB / 安装后 12.9MB | 满足目标；Electron AppImage 112MB 仅作回退 |
+| Tauri 2.0 + Rust | Tauri 1.1 + Electron 回退 | Tauri 核已落地：5.09MB deb、12.9MB 安装后；窗口状态与恢复已接 |
+| 安装包 < 15MB | deb 5.09MB / 安装后 12.9MB | 满足目标；Electron AppImage 112MB 仅作回退 |
 | 原生毛玻璃 | CSS 透明 + backdrop-filter | 透明胶囊无法采样桌面做原生模糊；Tauri Vibrancy/Acrylic 解决 |
 | AI 单段复盘 | 本地规则简报 | 未接 BYOK/内置额度；UI 已区分“本地规则 · 不联网” |
 | 延时摄影/坐姿 | 未实现 | V1.5，需要屏幕录制/摄像头权限 |
