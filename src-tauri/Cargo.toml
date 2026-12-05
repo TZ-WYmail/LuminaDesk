@@ -1,0 +1,25 @@
+[package]
+name = "luminadesk"
+version = "1.1.0"
+description = "LuminaDesk desktop focus companion"
+authors = ["LuminaDesk"]
+edition = "2021"
+
+[[bin]]
+name = "luminadesk"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rdev = "0.5"
+
+[profile.release]
+strip = true

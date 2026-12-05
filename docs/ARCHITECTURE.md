@@ -437,3 +437,10 @@ schema_migrations(version INTEGER PRIMARY KEY);
 | IME 上屏事件跨平台差异 | 中文字数不准 | 标注估算；用户校准；以趋势为主 |
 | AI 成本 | 毛利为负 | 缓存、限流、BYOK、规则兜底 |
 | 数据丢失 | 信任崩塌 | 自动备份、导出、迁移测试 |
+
+
+---
+
+## 实现状态（2026-12-05）
+
+Tauri 1.1 已落地在 `src-tauri/`：Tauri 2.13 + rdev + rusqlite，deb 5.08MB，安装后约 12.9MB。Electron 1.1 保留为回退版本。未完成项见 `docs/TAURI_MIGRATION.md`。

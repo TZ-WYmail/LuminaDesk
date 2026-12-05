@@ -1,8 +1,9 @@
 # LuminaDesk MVP 1.1 · 发布说明
 
 > 版本：`1.1.0-mvp`  
-> 形态：Electron 桌面应用（正式候选）  
-> 产物：`desktop/release/LuminaDesk-1.1.0-x86_64.AppImage`（约 112MB）  
+> 形态：Tauri 1.1 迁移版（推荐）+ Electron 1.1 回退版  
+> 产物：`src-tauri/target/release/bundle/deb/LuminaDesk_1.1.0_amd64.deb`（5.08MB）  
+> 回退产物：`desktop/release/LuminaDesk-1.1.0-x86_64.AppImage`（约 112MB）  
 > 日期：2026-12-05
 
 ---
@@ -11,7 +12,7 @@
 
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
-| 独立桌面窗口 | ✅ | 无浏览器地址栏；自定义标题栏、置顶、最小化/最大化/关闭、窗口位置记忆 |
+| 独立桌面窗口 | ✅ | 无浏览器地址栏；自定义标题栏、置顶、最小化/最大化/关闭；Electron 版含窗口位置记忆 |
 | 透明悬浮胶囊 | ✅ | 开始专注后收为 430×172 透明置顶窗口；可拖拽/贴边；透明区域鼠标穿透 |
 | 全局键鼠计数 | ✅（Linux X11） | `uiohook-napi` 全局钩子，只计数，不取字符 |
 | KPM / CPM | ✅ | 最近 60 秒滑动窗口，1 秒刷新 |
@@ -85,8 +86,8 @@ pnpm build
 
 | PRD | MVP 1.1 | 原因 |
 | --- | --- | --- |
-| Tauri 2.0 + Rust | Electron 33 | 当前环境缺 WebKitGTK 开发头文件；先用 Electron 验证真实采集与数据闭环 |
-| 安装包 < 15MB | AppImage 约 112MB | Electron 运行时体积；迁移 Tauri 后目标 < 15MB |
+| Tauri 2.0 + Rust | Tauri 1.1 + Electron 回退 | Tauri 核已落地：5.08MB deb、12.9MB 安装后；窗口状态记忆待补 |
+| 安装包 < 15MB | deb 5.08MB / 安装后 12.9MB | 满足目标；Electron AppImage 112MB 仅作回退 |
 | 原生毛玻璃 | CSS 透明 + backdrop-filter | 透明胶囊无法采样桌面做原生模糊；Tauri Vibrancy/Acrylic 解决 |
 | AI 单段复盘 | 本地规则简报 | 未接 BYOK/内置额度；UI 已区分“本地规则 · 不联网” |
 | 延时摄影/坐姿 | 未实现 | V1.5，需要屏幕录制/摄像头权限 |
@@ -97,14 +98,26 @@ pnpm build
 
 ## 5. 构建
 
+### Tauri（推荐）
+
 ```bash
 cd luminadesk/app
 pnpm install
 pnpm build
 
+cd ../src-tauri
+cargo tauri build --bundles deb
+```
+
+### Electron（回退）
+
+```bash
+cd luminadesk/app
+pnpm build
+
 cd ../desktop
 pnpm install
-pnpm dist:linux      # electron-builder → release/*.AppImage
+pnpm dist:linux
 ```
 
 产物：
@@ -136,4 +149,4 @@ desktop/release/
 1. **AI BYOK**：脱敏 JSON + 本地规则兜底。
 2. **权限引导与跨平台打包**：macOS 辅助功能、Windows 钩子兼容。
 3. **V1.5**：延时摄影 + 黑名单、端侧坐姿。
-4. **Tauri 迁移**：目标 < 15MB、原生毛玻璃、系统托盘/权限引导。当前已安装 Rust 1.100.1 与 Tauri CLI 2.13.0；系统 WebKitGTK 开发头文件仍需 root 安装，详见 `docs/ENVIRONMENT.md`。
+4. **Tauri 收尾**：窗口位置记忆、点击穿透/真实鼠标回归、托盘交互；详见 `docs/TAURI_MIGRATION.md`。

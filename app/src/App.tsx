@@ -38,9 +38,13 @@ const params =
   typeof window !== "undefined"
     ? new URLSearchParams(window.location.search)
     : new URLSearchParams();
-const desktopShell =
-  typeof window !== "undefined" && Boolean(window.luminaDesktop?.isDesktop);
-const productionMode = params.get("mode") === "production";
+const tauriRuntime =
+  typeof window !== "undefined" &&
+  Boolean(
+    (window as unknown as { __TAURI__?: unknown }).__TAURI__ ||
+      (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__,
+  );
+const productionMode = tauriRuntime || params.get("mode") === "production";
 
 const initialView = (() => {
   const requested = params.get("view");
@@ -71,6 +75,7 @@ function readSessions(): Session[] {
 }
 
 export default function App() {
+  const desktopShell = Boolean(window.luminaDesktop?.isDesktop);
   const [settings, setSettings] = useState<Settings>(() =>
     readObject(SETTINGS_KEY, DEFAULT_SETTINGS),
   );

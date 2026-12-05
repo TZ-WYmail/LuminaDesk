@@ -1,0 +1,575 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod store;
+mod telemetry;
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow,
+};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use telemetry::{Snapshot, Summary, Telemetry};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionMeta {
+    scene: String,
+    planned_sec: u64,
+    timelapse: bool,
+    posture: bool,
+}
+
+impl Default for SessionMeta {
+    fn default() -> Self {
+        Self {
+            scene: "writing".into(),
+            planned_sec: 1500,
+            timelapse: false,
+            posture: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartResult {
+    ok: bool,
+    snapshot: Snapshot,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppInfo {
+    mode: String,
+    version: String,
+    platform: String,
+}
+
+#[derive(Clone)]
+struct DragState {
+    start_x: f64,
+    start_y: f64,
+    window_x: i32,
+    window_y: i32,
+    scale: f64,
+}
+
+struct CompactState {
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    on_top: bool,
+}
+
+struct AppState {
+    telemetry: Mutex<Telemetry>,
+    store: Mutex<Option<Connection>>,
+    meta: Mutex<Option<SessionMeta>>,
+    drag: Mutex<Option<DragState>>,
+    compact: Mutex<Option<CompactState>>,
+    hook_started: AtomicBool,
+    data_dir: PathBuf,
+}
+
+fn lumina_data_dir() -> PathBuf {
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(config).join("LuminaDesk");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".config").join("LuminaDesk");
+    }
+    PathBuf::from("LuminaDesk")
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn main_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
+    app.get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())
+}
+
+fn recovery_path(state: &AppState) -> PathBuf {
+    state.data_dir.join("session-recovery.json")
+}
+
+fn write_recovery(state: &AppState) {
+    let (active, summary, started_at) = {
+        let telemetry = state.telemetry.lock().unwrap();
+        (
+            telemetry.active(),
+            telemetry.build_summary(),
+            telemetry.started_ms().unwrap_or_else(now_ms),
+        )
+    };
+    if !active {
+        return;
+    }
+    let meta = state
+        .meta
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_default();
+    let payload = serde_json::json!({
+        "version": 1,
+        "startedAt": started_at,
+        "updatedAt": now_ms(),
+        "meta": meta,
+        "summary": summary,
+    });
+    let _ = fs::write(recovery_path(state), payload.to_string());
+}
+
+fn clear_recovery_file(state: &AppState) {
+    let _ = fs::remove_file(recovery_path(state));
+}
+
+fn read_recovery(state: &AppState) -> Option<serde_json::Value> {
+    let text = fs::read_to_string(recovery_path(state)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let updated = value.get("updatedAt")?.as_u64()? as u128;
+    if now_ms().saturating_sub(updated) > 12 * 60 * 60 * 1000 {
+        clear_recovery_file(state);
+        return None;
+    }
+    let elapsed = value
+        .get("summary")
+        .and_then(|summary| summary.get("elapsedSec"))
+        .and_then(|elapsed| elapsed.as_u64())
+        .unwrap_or(0);
+    if elapsed < 60 {
+        clear_recovery_file(state);
+        return None;
+    }
+    Some(value)
+}
+
+fn ensure_hook(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if state.hook_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let result = rdev::listen(move |event| {
+            if let Some(state) = handle.try_state::<AppState>() {
+                if let Ok(mut telemetry) = state.telemetry.lock() {
+                    telemetry.handle(event);
+                }
+            }
+        });
+        if let Err(error) = result {
+            eprintln!("global input hook failed: {error:?}");
+        }
+    });
+}
+
+fn start_ticker(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut ticks = 0u64;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let Some(state) = app.try_state::<AppState>() else {
+                continue;
+            };
+            let snapshot = state.telemetry.lock().unwrap().snapshot();
+            if !snapshot.active {
+                ticks = 0;
+                continue;
+            }
+            let _ = app.emit("telemetry:tick", &snapshot);
+            ticks += 1;
+            if ticks % 30 == 0 {
+                write_recovery(&state);
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn window_minimize(app: tauri::AppHandle) -> Result<(), String> {
+    main_window(&app)?.minimize().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn window_close(app: tauri::AppHandle) -> Result<(), String> {
+    main_window(&app)?.close().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn window_toggle_pin(app: tauri::AppHandle) -> Result<bool, String> {
+    let window = main_window(&app)?;
+    let next = !window.is_always_on_top().map_err(|error| error.to_string())?;
+    window
+        .set_always_on_top(next)
+        .map_err(|error| error.to_string())?;
+    Ok(next)
+}
+
+#[tauri::command]
+fn window_toggle_maximize(app: tauri::AppHandle) -> Result<bool, String> {
+    let window = main_window(&app)?;
+    let maximized = window.is_maximized().map_err(|error| error.to_string())?;
+    if maximized {
+        window.unmaximize().map_err(|error| error.to_string())?;
+    } else {
+        window.maximize().map_err(|error| error.to_string())?;
+    }
+    Ok(!maximized)
+}
+
+#[tauri::command]
+fn window_drag_start(app: tauri::AppHandle, state: State<AppState>, x: f64, y: f64) -> Result<(), String> {
+    let window = main_window(&app)?;
+    let position = window.outer_position().map_err(|error| error.to_string())?;
+    let scale = window.scale_factor().map_err(|error| error.to_string())?;
+    *state.drag.lock().unwrap() = Some(DragState {
+        start_x: x,
+        start_y: y,
+        window_x: position.x,
+        window_y: position.y,
+        scale,
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn window_drag_move(app: tauri::AppHandle, state: State<AppState>, x: f64, y: f64) -> Result<(), String> {
+    let Some(drag) = state.drag.lock().unwrap().clone() else {
+        return Ok(());
+    };
+    let window = main_window(&app)?;
+    let next_x = drag.window_x + ((x - drag.start_x) * drag.scale).round() as i32;
+    let next_y = drag.window_y + ((y - drag.start_y) * drag.scale).round() as i32;
+    window
+        .set_position(PhysicalPosition::new(next_x, next_y))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn window_drag_end(app: tauri::AppHandle, state: State<AppState>) -> Result<(), String> {
+    *state.drag.lock().unwrap() = None;
+    let window = main_window(&app)?;
+    let Ok(Some(monitor)) = window.current_monitor() else {
+        return Ok(());
+    };
+    let scale = monitor.scale_factor();
+    let position = window.outer_position().map_err(|error| error.to_string())?;
+    let size = window.outer_size().map_err(|error| error.to_string())?;
+    let margin = (24.0 * scale) as i32;
+    let left = monitor.position().x;
+    let top = monitor.position().y;
+    let right = left + monitor.size().width as i32;
+    let bottom = top + monitor.size().height as i32;
+    let mut x = position.x;
+    let mut y = position.y;
+    if x <= left + margin {
+        x = left;
+    } else if x + size.width as i32 >= right - margin {
+        x = right - size.width as i32;
+    }
+    if y <= top + margin {
+        y = top;
+    } else if y + size.height as i32 >= bottom - margin {
+        y = bottom - size.height as i32;
+    }
+    window
+        .set_position(PhysicalPosition::new(x, y))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn enter_compact(app: tauri::AppHandle, state: State<AppState>) -> Result<(), String> {
+    let window = main_window(&app)?;
+    if state.compact.lock().unwrap().is_some() {
+        return Ok(());
+    }
+    let position = window.outer_position().map_err(|error| error.to_string())?;
+    let size = window.outer_size().map_err(|error| error.to_string())?;
+    let on_top = window.is_always_on_top().map_err(|error| error.to_string())?;
+    *state.compact.lock().unwrap() = Some(CompactState {
+        position,
+        size,
+        on_top,
+    });
+    let monitor = window
+        .current_monitor()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "no monitor".to_string())?;
+    let scale = monitor.scale_factor();
+    let width = (430.0 * scale) as i32;
+    let height = (172.0 * scale) as i32;
+    let margin = (24.0 * scale) as i32;
+    let x = monitor.position().x + monitor.size().width as i32 - width - margin;
+    let y = monitor.position().y + monitor.size().height as i32 - height - margin;
+    let _ = window.unmaximize();
+    let _ = window.set_resizable(true);
+    window
+        .set_size(PhysicalSize::new(width as u32, height as u32))
+        .map_err(|error| error.to_string())?;
+    window
+        .set_position(PhysicalPosition::new(x, y))
+        .map_err(|error| error.to_string())?;
+    window
+        .set_always_on_top(true)
+        .map_err(|error| error.to_string())?;
+    window
+        .set_skip_taskbar(true)
+        .map_err(|error| error.to_string())?;
+    let resize_window = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(180));
+        let _ = resize_window.set_size(PhysicalSize::new(width as u32, height as u32));
+        let _ = resize_window.set_position(PhysicalPosition::new(x, y));
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn exit_compact(app: tauri::AppHandle, state: State<AppState>) -> Result<(), String> {
+    let window = main_window(&app)?;
+    let Some(compact) = state.compact.lock().unwrap().take() else {
+        return Ok(());
+    };
+    window
+        .set_skip_taskbar(false)
+        .map_err(|error| error.to_string())?;
+    window
+        .set_always_on_top(compact.on_top)
+        .map_err(|error| error.to_string())?;
+    let _ = window.set_resizable(true);
+    window
+        .set_size(PhysicalSize::new(compact.size.width, compact.size.height))
+        .map_err(|error| error.to_string())?;
+    window
+        .set_position(compact.position)
+        .map_err(|error| error.to_string())?;
+    let resize_window = window.clone();
+    let size = PhysicalSize::new(compact.size.width, compact.size.height);
+    let position = compact.position;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(180));
+        let _ = resize_window.set_size(size);
+        let _ = resize_window.set_position(position);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn set_compact_expanded(app: tauri::AppHandle, expanded: bool) -> Result<(), String> {
+    let window = main_window(&app)?;
+    let scale = window.scale_factor().map_err(|error| error.to_string())?;
+    let position = window.outer_position().map_err(|error| error.to_string())?;
+    let size = window.outer_size().map_err(|error| error.to_string())?;
+    let height = if expanded { 336.0 } else { 172.0 };
+    let new_height = (height * scale) as i32;
+    window
+        .set_size(PhysicalSize::new((430.0 * scale) as u32, new_height as u32))
+        .map_err(|error| error.to_string())?;
+    window
+        .set_position(PhysicalPosition::new(
+            position.x,
+            position.y + size.height as i32 - new_height,
+        ))
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_click_through(app: tauri::AppHandle, active: bool) -> Result<(), String> {
+    main_window(&app)?
+        .set_ignore_cursor_events(active)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn start_telemetry(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    meta: SessionMeta,
+) -> StartResult {
+    *state.meta.lock().unwrap() = Some(meta);
+    clear_recovery_file(&state);
+    ensure_hook(&app);
+    let snapshot = state.telemetry.lock().unwrap().start();
+    StartResult { ok: true, snapshot }
+}
+
+#[tauri::command]
+fn pause_telemetry(state: State<AppState>) -> Snapshot {
+    state.telemetry.lock().unwrap().pause()
+}
+
+#[tauri::command]
+fn resume_telemetry(state: State<AppState>) -> Snapshot {
+    state.telemetry.lock().unwrap().resume()
+}
+
+#[tauri::command]
+fn snapshot_telemetry(state: State<AppState>) -> Snapshot {
+    state.telemetry.lock().unwrap().snapshot()
+}
+
+#[tauri::command]
+fn stop_telemetry(state: State<AppState>) -> Summary {
+    let summary = state.telemetry.lock().unwrap().stop();
+    clear_recovery_file(&state);
+    *state.meta.lock().unwrap() = None;
+    summary
+}
+
+#[tauri::command]
+fn list_sessions(state: State<AppState>) -> Result<Vec<store::Session>, String> {
+    let connection = state.store.lock().unwrap();
+    match connection.as_ref() {
+        Some(connection) => store::list_sessions(connection),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+fn save_session(state: State<AppState>, session: store::Session) -> Result<bool, String> {
+    let connection = state.store.lock().unwrap();
+    if let Some(connection) = connection.as_ref() {
+        store::save_session(connection, &session)?;
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+fn get_recovery(state: State<AppState>) -> Option<serde_json::Value> {
+    read_recovery(&state)
+}
+
+#[tauri::command]
+fn clear_recovery(state: State<AppState>) -> bool {
+    clear_recovery_file(&state);
+    true
+}
+
+#[tauri::command]
+fn get_app_info() -> AppInfo {
+    AppInfo {
+        mode: "production".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        platform: std::env::consts::OS.into(),
+    }
+}
+
+fn main() {
+    if std::env::var_os("GDK_BACKEND").is_none() {
+        std::env::set_var("GDK_BACKEND", "x11");
+    }
+    let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
+        .with_handler(|app, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                let _ = app.emit("ghost:toggle", ());
+            }
+        })
+        .build();
+
+    tauri::Builder::default()
+        .plugin(shortcut_plugin)
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+        .setup(|app| {
+            let data_dir = lumina_data_dir();
+            fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
+            let connection = store::open_store(&data_dir.join("luminadesk.sqlite"))
+                .map_err(|error| error.to_string())?;
+            app.manage(AppState {
+                telemetry: Mutex::new(Telemetry::new()),
+                store: Mutex::new(Some(connection)),
+                meta: Mutex::new(None),
+                drag: Mutex::new(None),
+                compact: Mutex::new(None),
+                hook_started: AtomicBool::new(false),
+                data_dir,
+            });
+            if let Err(error) = app.global_shortcut().register("Alt+Shift+G") {
+                eprintln!("global shortcut registration failed: {error}");
+            }
+
+            let show = MenuItem::with_id(app, "show", "显示", true, None::<&str>)?;
+            let hide = MenuItem::with_id(app, "hide", "隐藏", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &hide, &quit])?;
+            let tray = TrayIconBuilder::new()
+                .icon(
+                    app.default_window_icon()
+                        .cloned()
+                        .ok_or_else(|| "missing app icon".to_string())?,
+                )
+                .tooltip("澄镜专注 · LuminaDesk")
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "hide" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.hide();
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .build(app)?;
+            std::mem::forget(tray);
+
+            start_ticker(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                let app = window.app_handle();
+                if let Some(state) = app.try_state::<AppState>() {
+                    write_recovery(&state);
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            window_minimize,
+            window_close,
+            window_toggle_pin,
+            window_toggle_maximize,
+            window_drag_start,
+            window_drag_move,
+            window_drag_end,
+            enter_compact,
+            exit_compact,
+            set_compact_expanded,
+            set_click_through,
+            start_telemetry,
+            pause_telemetry,
+            resume_telemetry,
+            snapshot_telemetry,
+            stop_telemetry,
+            list_sessions,
+            save_session,
+            get_recovery,
+            clear_recovery,
+            get_app_info,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running LuminaDesk");
+}

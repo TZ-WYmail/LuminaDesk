@@ -3,3 +3,5 @@ dist
 .DS_Store
 *.local
 desktop/release
+src-tauri/target
+src-tauri/gen

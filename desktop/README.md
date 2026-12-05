@@ -1,6 +1,6 @@
 # LuminaDesk 桌面端
 
-`desktop/` 是正式候选的 Electron 主进程，负责窗口、托盘、全局键鼠遥测、SQLite 与生产/评审模式。
+`desktop/` 是 **Electron 1.1 回退版**的主进程。正式候选已迁移到 `src-tauri/`（Tauri 1.1，deb 5.08MB/安装后 12.9MB）；Electron 版保留窗口状态记忆等完整能力。
 
 ## 启动正式版
 

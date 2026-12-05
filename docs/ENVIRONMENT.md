@@ -1,71 +1,60 @@
-# 开发环境与 Tauri 迁移状态
+# 开发环境与 Tauri 状态
 
-> 更新：2026-12-05
+> 更新：2026-12-05  
+> 状态：**Tauri 构建环境已就绪**
 
 ## 已安装
 
-| 工具 | 版本 | 位置 |
-| --- | --- | --- |
-| Rust | 1.100.1 | `~/.cargo/bin/rustc` |
-| Cargo | 1.100.1 | `~/.cargo/bin/cargo` |
-| Tauri CLI | 2.13.0（`cargo-tauri`） | `~/.cargo/bin/cargo-tauri` |
-| Node.js | 22.23.5 | 系统 |
-| pnpm | 12.15.0 | 系统 |
-| Electron | 33.4.11 | `desktop/node_modules` |
+| 工具/库 | 版本 |
+| --- | --- |
+| Rust | 1.100.1 |
+| Cargo | 1.100.1 |
+| Tauri CLI | 2.13.0（`cargo tauri`） |
+| Node.js | 22.23.5 |
+| pnpm | 12.15.0 |
+| WebKitGTK | 2.52.6（运行时 + 开发头文件） |
+| JavaScriptCoreGTK | 2.52.6 dev |
+| GTK3 | 3.24.52 dev |
+| librsvg2 | 2.61.3 dev |
+| libayatana-appindicator3 | 0.5.94 dev |
+| patchelf | 0.18.0 |
+| xdotool / libxdo / libxtst | 已安装 |
 
 验证：
 
 ```bash
-~/.cargo/bin/cargo tauri --version
-# tauri-cli 2.13.0
+cd /home/tz-legion/桌面/project/luminadesk
+~/.cargo/bin/cargo tauri info
 ```
 
-## 仍缺少
+关键输出：
 
-`cargo tauri info` 报告：
+```text
+✔ webkit2gtk-4.1: 2.52.6
+✔ rsvg2: 2.61.3
+✔ rustc: 1.100.1
+tauri-cli 2.13.0
+```
 
-- `webkit2gtk-4.1` 开发头文件：未安装
-- `rsvg2` 开发包：未安装
-- 运行 Tauri 构建还需要 `libayatana-appindicator3-dev`、`patchelf` 等
-
-因此 **Tauri 工程还不能在本机直接编译**。Electron MVP 1.1 仍是当前可运行/可打包的正式候选。
-
-## 为什么没有自动装上
-
-- 宿主 `sudo` 需要交互式密码，当前会话无法非交互安装 apt 包。
-- 尝试用 Docker 构建 Ubuntu 工具链时，Docker Hub registry 连接超时；改用本地镜像后 apt update 也长时间无响应。
-- 已在 `~/.cargo` 安装 Rust/Tauri CLI，这部分不依赖 root。
-
-## 解除阻塞
-
-在有 root 权限的同一台机器上执行：
+## Tauri 构建
 
 ```bash
-sudo apt update
-sudo apt install -y \
-  libwebkit2gtk-4.1-dev \
-  libjavascriptcoregtk-4.1-dev \
-  libgtk-3-dev \
-  librsvg2-dev \
-  libayatana-appindicator3-dev \
-  patchelf
+cd app && pnpm build
+cd ../src-tauri
+cargo tauri build --bundles deb
 ```
 
-然后：
+产物：
 
-```bash
-cd luminadesk
-~/.cargo/bin/cargo tauri --version
+```text
+src-tauri/target/release/bundle/deb/LuminaDesk_1.1.0_amd64.deb  5.08 MiB
+src-tauri/target/release/luminadesk                             13 MB
 ```
 
-即可开始 Tauri 壳迁移。迁移目标：
+安装后约 12.9 MB，满足 < 15MB 目标。详见 `docs/TAURI_MIGRATION.md`。
 
-- 原生毛玻璃 / 无边框窗口
-- 包体从 Electron 的约 112MB 降到 < 15MB（依赖系统 WebKit）
-- 权限引导与代码签名
+## 备注
 
-## 当前建议
-
-1. 保留 Electron MVP 1.1 作为可用版本。
-2. 在具备 root 的构建机安装上述依赖后，创建 `src-tauri`。
-3. 用 Rust 重写遥测/SQLite/窗口控制，前端复用 `app/`。
+- 宿主仍使用 Wayland；Tauri 启动时设置 `GDK_BACKEND=x11`，与 `rdev` X11 钩子保持一致。
+- 系统 WebKitGTK 是 Tauri 运行依赖，不随 `.deb` 打包；AppImage 会打包，体积约 87MB。
+- Electron 1.1 保留为回退版本，产物在 `desktop/release/`。
