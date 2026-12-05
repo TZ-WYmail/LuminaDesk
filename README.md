@@ -3,7 +3,7 @@
 > **桌面评审版 0.1** · 独立桌面窗口（Electron 评审壳）· 无需浏览器  
 > 三态伪小组件 + AI 复盘 + 内置 8 项 QA 审核清单
 
-![四态速览：总览、专注、复盘、QA 审核](design/screenshots/overview.webp)
+![四视角速览：总览、复盘、QA 审核、设置](design/screenshots/overview.webp)
 
 ---
 
