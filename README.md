@@ -70,12 +70,12 @@ LUMINA_MODE=production pnpm exec electron --no-sandbox .
 | --- | --- |
 | ![首屏](design/screenshots/dashboard-prod.webp) | ![胶囊](design/screenshots/focus.webp) |
 
-| 真实单段复盘 | 设置 |
+| 真实单段复盘 | 崩溃恢复 |
 | --- | --- |
-| ![复盘](design/screenshots/recap-prod.webp) | ![设置](design/screenshots/settings.webp) |
+| ![复盘](design/screenshots/recap-prod.webp) | ![恢复](design/screenshots/recovery.webp) |
 
 > 胶囊截图为悬浮态合成示意：实际窗口是透明置顶窗口，背景为你当时的桌面。  
-> 设置页截图来自评审版，正式版字段一致。
+> 恢复截图使用 20 分钟测试快照，正式版数据来自本机 30 秒快照。
 
 ---
 
