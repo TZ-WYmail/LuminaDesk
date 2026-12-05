@@ -125,7 +125,7 @@ pnpm dist:linux
 ## 已知边界
 
 - Tauri 版尚未做窗口位置跨重启记忆；Electron 版已有。
-- Tauri 版鼠标点击目前通过辅助功能点击完成回归；X11 合成鼠标注入未触发，实机鼠标与点击穿透需要再做一次人工回归。
+- 鼠标点击的自动化回归通过辅助功能完成；X11 合成鼠标注入在 Electron/Tauri 均未触发，物理鼠标与点击穿透需实机确认（测试环境限制，不是 Tauri 特有）。
 - Tauri 托盘使用已弃用的 libayatana，功能可用但有 warning。
 - Tauri AppImage 为 87MB；Linux 推荐 `.deb`，依赖系统 WebKitGTK。
 - 延时摄影、坐姿、云端 AI、同步/小程序仍未实现。
