@@ -1,62 +1,75 @@
-# LuminaDesk 桌面评审壳
+# LuminaDesk 桌面端
 
-这是把 `app/` 的 React 原型装进正常桌面窗口的 **Electron 评审壳**。  
-它不是最终发行版；正式产品按 `docs/ARCHITECTURE.md` 使用 Tauri 2.0 + Rust 采集层。
+`desktop/` 是正式候选的 Electron 主进程，负责窗口、托盘、全局键鼠遥测、SQLite 与生产/评审模式。
 
-## 启动
-
-第一次需要先构建 UI：
+## 启动正式版
 
 ```bash
-cd ../app
-pnpm install
-pnpm build
+./launch-prod.sh
 ```
 
-然后启动桌面窗口：
+`launch-prod.sh` 优先执行：
+
+```text
+release/LuminaDesk-1.0.0-x86_64.AppImage
+```
+
+本机未安装 FUSE，使用 `--appimage-extract-and-run --no-sandbox`。  
+系统应用菜单中的「澄镜专注」也指向该脚本。
+
+开发态生产 UI：
 
 ```bash
+cd ../app && pnpm build
+LUMINA_MODE=production pnpm exec electron --no-sandbox .
+```
+
+## 构建 AppImage
+
+```bash
+cd ../app && pnpm build
 cd ../desktop
 pnpm install
-pnpm exec electron --no-sandbox .
+pnpm dist:linux
 ```
 
-或使用脚本 / 应用菜单：
+## 评审模式
 
 ```bash
 ./launch.sh
 ```
 
-Linux 下需要 `--no-sandbox`，因为本机没有把 Electron 的 `chrome-sandbox` 配置为 setuid。  
-macOS / Windows 的开发环境可直接 `pnpm start`，不需要该参数。
+- 标题栏显示「桌面评审版 · QA BUILD 0.1」。
+- `F2` / 「QA 审核」打开 Q1–Q8 清单。
+- 使用演示数据，便于 UI 评审。
 
-## 窗口
+## 正式模式
 
-- 1120×860，无浏览器地址栏；自定义 36px 标题栏。
-- 标题栏：品牌 / “桌面评审版 · QA BUILD 0.1” / QA、置顶、最小化、最大化、关闭。
-- 窗口可拖动、可置顶、可最大化；尺寸/位置会记住。
-- 点「开始学习」后，窗口收成 430×172 的透明置顶胶囊；可拖动、贴边，透明区域鼠标穿透。
-- 主窗口按 `F2` 或点标题栏「QA 审核」打开 8 项审核清单；专注胶囊态按 `F2` 不响应。
-- 托盘菜单：显示 / 隐藏 / 退出；重复启动会聚焦已有窗口。
+- 标题栏「LUMINA DESK 1.0 · MVP」，无 QA / 示例入口。
+- 真实全局键鼠计数（Linux X11/XWayland），60 秒 KPM/CPM。
+- 会话写入 `~/.config/LuminaDesk/luminadesk.sqlite`。
+- 本地规则复盘，不联网。
+- 透明胶囊、托盘、单实例、窗口位置记忆。
 
 ## 文件
 
 ```text
 desktop/
-├── main.cjs          # BrowserWindow + IPC
-├── preload.cjs       # contextBridge：窗口控制、剪贴板
-├── launch.sh         # Linux 启动脚本
+├── main.cjs          # 窗口、托盘、IPC、数据/遥测编排
+├── preload.cjs       # contextBridge
+├── telemetry.cjs     # uiohook 全局键鼠计数
+├── store.cjs         # sql.js SQLite 会话库
+├── launch.sh         # 评审模式
+├── launch-prod.sh    # 正式模式 / AppImage
 ├── LuminaDesk.desktop
-├── assets/icon.png   # 应用图标
-├── assets/tray.png   # 托盘图标
-└── package.json
+├── assets/
+└── release/          # AppImage（gitignored）
 ```
 
 ## 已知限制
 
-- 仍是 UI 原型：无真实键鼠/截屏/摄像头采集。
-- 窗口背景是应用内壁纸，不是真正的桌面透明悬浮；正式版用 Tauri 原生窗口实现。
-- 延时摄影、AI 复盘为占位/模板。
-- 开机自启、多显示器吸附、贴边细条形态尚未实现。
-- 透明胶囊无法采样桌面做原生模糊（Electron 限制）。
-- 托盘是否显示取决于 Linux 桌面是否安装 AppIndicator 扩展。
+- Electron 运行包约 112MB；Tauri 目标 < 15MB。
+- 透明胶囊无法采样桌面做原生模糊。
+- 全局钩子对原生 Wayland 应用可能不完整。
+- 延时摄影、坐姿、云端 AI 尚未接入。
+- 托盘显示依赖 Linux AppIndicator 扩展。

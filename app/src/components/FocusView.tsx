@@ -17,6 +17,7 @@ const clamp = (value: number, min: number, max: number) =>
 
 export function FocusView({
   config,
+  production,
   compact,
   autoSnap,
   onFinish,
@@ -24,6 +25,7 @@ export function FocusView({
   onToast,
 }: {
   config: FocusConfig;
+  production: boolean;
   compact: boolean;
   autoSnap: boolean;
   onFinish: OnFinish;
@@ -45,13 +47,16 @@ export function FocusView({
   );
   const [dragging, setDragging] = useState(false);
   const [telemetry, setTelemetry] = useState(() => ({
-    kpm: scene.baseKpm,
-    cpm: scene.baseCpm,
+    kpm: production ? 0 : scene.baseKpm,
+    cpm: production ? 0 : scene.baseCpm,
     history: Array.from({ length: 20 }, (_, index) =>
-      Math.round(scene.baseKpm * (0.9 + Math.sin(index / 3) * 0.08)),
+      production
+        ? 0
+        : Math.round(scene.baseKpm * (0.9 + Math.sin(index / 3) * 0.08)),
     ),
   }));
   const finishedRef = useRef(false);
+  const telemetryStoppedRef = useRef(false);
   const lastGhostToggleRef = useRef(0);
   const capsuleRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{
@@ -66,13 +71,51 @@ export function FocusView({
     if (finishedRef.current) return;
     finishedRef.current = true;
     const seconds = clamp(elapsedRef.current, 1, config.countUp ? 86_400 : durationSec);
-    onFinish({
+    const base = {
       elapsedSeconds: seconds,
       plannedSeconds: durationSec,
       scene: config.scene,
       timelapse: config.timelapse,
       posture: config.posture,
-    });
+    };
+    if (production) {
+      telemetryStoppedRef.current = true;
+      const zeroStats = {
+        netInput: 0,
+        deleteRate: 0,
+        kpm: 0,
+        cpm: 0,
+        curve: [],
+        keyCount: 0,
+        clickCount: 0,
+        deleteCount: 0,
+      };
+      const api = window.luminaDesktop;
+      if (!api?.stopTelemetry) {
+        onFinish({ ...base, stats: zeroStats });
+        return;
+      }
+      api
+        .stopTelemetry()
+        .then((summary) =>
+          onFinish({
+            ...base,
+            stats: {
+              netInput: summary.netInput,
+              deleteRate: summary.deleteRate,
+              kpm: summary.kpm,
+              cpm: summary.cpm,
+              curve: summary.curve,
+              keyCount: summary.keyCount,
+              clickCount: summary.clickCount,
+              deleteCount: summary.deleteCount,
+            },
+          }),
+        )
+        .catch(() => onFinish({ ...base, stats: zeroStats }));
+      return;
+    }
+    onFinish(base);
   }, [
     config.countUp,
     config.posture,
@@ -80,6 +123,7 @@ export function FocusView({
     config.timelapse,
     durationSec,
     onFinish,
+    production,
   ]);
 
   useEffect(() => {
@@ -103,6 +147,52 @@ export function FocusView({
   }, [config.countUp, durationSec, elapsed, finish]);
 
   useEffect(() => {
+    if (!production || !window.luminaDesktop) return;
+    const api = window.luminaDesktop;
+    let alive = true;
+    const applySnapshot = (snapshot: {
+      kpm: number;
+      cpm: number;
+    }) => {
+      if (!alive) return;
+      setTelemetry((previous) => ({
+        kpm: snapshot.kpm,
+        cpm: snapshot.cpm,
+        history: [...previous.history.slice(-23), snapshot.kpm],
+      }));
+    };
+    api
+      .startTelemetry()
+      .then((result) => {
+        if (!alive) return;
+        if (!result.ok) {
+          onToast("全局键鼠监听不可用 · 本次只记录时长");
+          return;
+        }
+        applySnapshot(result.snapshot);
+      })
+      .catch(() => {
+        if (alive) onToast("全局键鼠监听不可用 · 本次只记录时长");
+      });
+    api.onTelemetryTick(applySnapshot);
+    return () => {
+      alive = false;
+      api.offTelemetryTick();
+      if (!telemetryStoppedRef.current) {
+        telemetryStoppedRef.current = true;
+        api.stopTelemetry().catch(() => {});
+      }
+    };
+  }, [production, onToast]);
+
+  useEffect(() => {
+    if (!production) return;
+    if (paused) window.luminaDesktop?.pauseTelemetry();
+    else window.luminaDesktop?.resumeTelemetry();
+  }, [paused, production]);
+
+  useEffect(() => {
+    if (production) return;
     if (paused) return;
     const timer = window.setInterval(() => {
       setTelemetry((previous) => {
@@ -129,7 +219,7 @@ export function FocusView({
   }, [paused, scene.baseCpm, scene.baseKpm]);
 
   useEffect(() => {
-    if (!config.posture || paused) return;
+    if (production || !config.posture || paused) return;
     const show = window.setTimeout(() => {
       setPostureAlert(true);
       setPostureWatch(true);
@@ -145,10 +235,11 @@ export function FocusView({
   }, [config.posture, paused]);
 
   useEffect(() => {
+    if (production) return;
     if (config.scene !== "writing" || snoozed || paused) return;
     const timer = window.setTimeout(() => setDrift(true), 36_000);
     return () => window.clearTimeout(timer);
-  }, [config.scene, paused, snoozed]);
+  }, [config.scene, paused, production, snoozed]);
 
   const toggleGhost = useCallback(() => {
     const now = Date.now();
@@ -332,13 +423,13 @@ export function FocusView({
           <b>{paused ? "已暂停" : "专注中"}</b>
           <span className="focus-status__divider" />
           <span>{scene.name}</span>
-          {config.timelapse && (
+          {!production && config.timelapse && (
             <span className="lapse-chip">
               <i />
               LAPSE · 30s
             </span>
           )}
-          {config.posture && (
+          {!production && config.posture && (
             <span className={`posture-chip ${postureWatch ? "is-watch" : ""}`}>
               <Icon name="posture" size={12} />
               {postureWatch ? "坐姿提醒" : "坐姿良好"}
@@ -420,10 +511,12 @@ export function FocusView({
             <span>CPM</span>
             <b>{telemetry.cpm}</b>
           </div>
-          <span
-            className={`posture-dot ${postureWatch ? "is-watch" : ""}`}
-            title={postureWatch ? "坐姿提醒：肩颈前倾" : "坐姿良好"}
-          />
+          {!production && (
+            <span
+              className={`posture-dot ${postureWatch ? "is-watch" : ""}`}
+              title={postureWatch ? "坐姿提醒：肩颈前倾" : "坐姿良好"}
+            />
+          )}
           <div className="cap-actions">
             <button
               type="button"

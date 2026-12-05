@@ -238,14 +238,19 @@ function todaySessions(now: Date): Session[] {
   });
 }
 
-export function buildYear(now = new Date()): DayRecord[] {
+export function buildYear(now = new Date(), demo = true): DayRecord[] {
   const today = startOfDay(now);
   const records: DayRecord[] = [];
   for (let offset = 364; offset >= 0; offset -= 1) {
     const date = addDays(today, -offset);
     const key = dateKey(date);
-    const sessions =
-      offset === 0 ? todaySessions(now) : date > today ? [] : generatedDay(date, key);
+    const sessions = !demo
+      ? []
+      : offset === 0
+        ? todaySessions(now)
+        : date > today
+          ? []
+          : generatedDay(date, key);
     records.push({
       key,
       date,
@@ -498,6 +503,13 @@ export function createLiveRecap(
   plannedSeconds: number,
   sceneId: SceneId,
   now = new Date(),
+  stats?: {
+    netInput: number;
+    deleteRate: number;
+    kpm: number;
+    cpm: number;
+    curve: number[];
+  },
 ): RecapData {
   const scene = sceneById(sceneId);
   const minutes = Math.max(1, Math.round(elapsedSeconds / 60));
@@ -522,14 +534,27 @@ export function createLiveRecap(
   const lastThird =
     curve.slice(-Math.max(1, Math.floor(points / 3))).reduce((a, b) => a + b, 0) /
     Math.max(1, Math.floor(points / 3));
-  const deleteRate = Number((0.055 + rng() * 0.12 + variance * 0.18).toFixed(3));
-  const postureScore = Math.round(82 + rng() * 16);
-  const kpm = Math.round(scene.baseKpm * (0.86 + rng() * 0.24));
-  const cpm = Math.round(scene.baseCpm * (0.8 + rng() * 0.4));
-  const netInput = Math.round(
-    minutes * (sceneId === "writing" ? 49 : sceneId === "reading" ? 7 : 3) *
-      (0.82 + rng() * 0.32),
-  );
+  const deleteRate = stats
+    ? stats.deleteRate
+    : Number((0.055 + rng() * 0.12 + variance * 0.18).toFixed(3));
+  const postureScore = stats ? 0 : Math.round(82 + rng() * 16);
+  const kpm = stats
+    ? Math.round(stats.kpm)
+    : Math.round(scene.baseKpm * (0.86 + rng() * 0.24));
+  const cpm = stats
+    ? Math.round(stats.cpm)
+    : Math.round(scene.baseCpm * (0.8 + rng() * 0.4));
+  const netInput = stats
+    ? stats.netInput
+    : Math.round(
+        minutes * (sceneId === "writing" ? 49 : sceneId === "reading" ? 7 : 3) *
+          (0.82 + rng() * 0.32),
+      );
+  const realCurve = stats
+    ? stats.curve?.length
+      ? stats.curve
+      : [0]
+    : curve;
 
   let markerIndex = 0;
   let largestDrop = 0;
@@ -542,29 +567,33 @@ export function createLiveRecap(
   }
 
   const tag =
-    deleteRate > 0.16
-      ? "高频改稿攻坚型"
-      : lastThird > firstThird * 1.16
-        ? "渐入佳境型"
-        : variance > 0.035
-          ? "轻度分心波动型"
-          : "稳定输出型";
+    stats && minutes < 10
+      ? "样本不足"
+      : deleteRate > 0.16
+        ? "高频改稿攻坚型"
+        : lastThird > firstThird * 1.16
+          ? "渐入佳境型"
+          : variance > 0.035
+            ? "轻度分心波动型"
+            : "稳定输出型";
 
   const tagNote =
-    tag === "高频改稿攻坚型"
-      ? "删改密集，正处于结构重组阶段"
-      : tag === "渐入佳境型"
-        ? "后半程输出抬升，注意力逐渐收束"
-        : tag === "轻度分心波动型"
-          ? "节奏有起伏，但很快回到轨道"
-          : "输出平稳，注意力耐力良好";
+    tag === "样本不足"
+      ? "时长太短，先把第一段完整跑完"
+      : tag === "高频改稿攻坚型"
+        ? "删改密集，正处于结构重组阶段"
+        : tag === "渐入佳境型"
+          ? "后半程输出抬升，注意力逐渐收束"
+          : tag === "轻度分心波动型"
+            ? "节奏有起伏，但很快回到轨道"
+            : "输出平稳，注意力耐力良好";
 
   const markerMinute = Math.min(minutes, markerIndex + 1);
   const firstHalf = Math.round(firstThird * 100);
   const lastHalf = Math.round(lastThird * 100);
   const diagnosis =
     minutes < 10
-      ? `本轮只有 ${minutes} 分钟，样本还不足以判断节奏。先完成一个完整的 25 分钟番茄钟，AI 再帮你看趋势。`
+      ? `本轮只有 ${minutes} 分钟，样本还不足以判断节奏。先完成一个完整的 25 分钟番茄钟，再来看趋势。`
       : tag === "高频改稿攻坚型"
         ? `删除修正率达到 ${(deleteRate * 100).toFixed(1)}%，第 ${markerMinute} 分钟附近有一次明显回改。你在边写边重构，产出感会被低估；下一轮先把结构冻结，再允许自己润色。`
         : tag === "渐入佳境型"
@@ -573,8 +602,9 @@ export function createLiveRecap(
             ? `曲线有 ${Math.max(2, Math.round(variance * 260))} 次明显起伏，第 ${markerMinute} 分钟出现一次回落，随后回到轨道。整体不算失控，但可以试着把手机移出视线。`
             : `输出曲线整体平稳，波动很小。第 ${markerMinute} 分钟有一次短暂停顿，更像是在思考而不是分心。保持这个节奏，下一轮可以适当加长 10 分钟。`;
 
-  const postureNote =
-    postureScore >= 93
+  const postureNote = stats
+    ? "本轮未开启坐姿监测。正式版接入摄像头后，这里会给出体态建议。"
+    : postureScore >= 93
       ? `坐姿达标率 ${postureScore}%，本轮没有触发提醒。屏幕高度和视线保持得不错。`
       : `本轮触发 ${Math.max(1, Math.round((100 - postureScore) / 5))} 次低头提醒，多集中在中后段。休息时做一组颈椎后仰拉伸，再把屏幕抬高约 3 厘米。`;
 
@@ -598,14 +628,20 @@ export function createLiveRecap(
     postureScore,
     kpm,
     cpm,
-    curve,
-    markerIndex,
+    curve: realCurve,
+    markerIndex: stats
+      ? Math.min(realCurve.length - 1, Math.max(0, markerIndex))
+      : markerIndex,
     markerLabel: `第 ${markerMinute} 分钟 · 节奏短暂回落`,
     diagnosis,
     postureNote,
     suggestion,
-    timelapseFrames: Math.max(1, Math.round((minutes * 60) / 30)),
-    timelapseSeconds: Math.max(1, Math.round((minutes * 60) / 30) / 24),
+    timelapseFrames: stats
+      ? 0
+      : Math.max(1, Math.round((minutes * 60) / 30)),
+    timelapseSeconds: stats
+      ? 0
+      : Math.max(1, Math.round((minutes * 60) / 30) / 24),
   };
 }
 

@@ -78,10 +78,22 @@ export interface RecapData {
   isSample?: boolean;
 }
 
+export interface FocusStats {
+  netInput: number;
+  deleteRate: number;
+  kpm: number;
+  cpm: number;
+  curve: number[];
+  keyCount: number;
+  clickCount: number;
+  deleteCount: number;
+}
+
 export type OnFinish = (payload: {
   elapsedSeconds: number;
   plannedSeconds: number;
   scene: SceneId;
   timelapse: boolean;
   posture: boolean;
+  stats?: FocusStats;
 }) => void;

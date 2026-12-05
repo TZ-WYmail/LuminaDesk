@@ -2,9 +2,11 @@ import { useState, type PointerEvent as ReactPointerEvent } from "react";
 import { BrandMark, Icon } from "./icons";
 
 export function DesktopTitleBar({
+  production,
   qaOpen,
   onOpenQa,
 }: {
+  production: boolean;
   qaOpen: boolean;
   onOpenQa: () => void;
 }) {
@@ -51,18 +53,20 @@ export function DesktopTitleBar({
       </div>
       <div className="app-titlebar__center">
         <i />
-        桌面评审版 · QA BUILD 0.1
+        {production ? "LUMINA DESK 1.0 · MVP" : "桌面评审版 · QA BUILD 0.1"}
       </div>
       <div className="app-titlebar__actions">
-        <button
-          type="button"
-          className={`titlebar-qa ${qaOpen ? "is-active" : ""}`}
-          onClick={onOpenQa}
-          title="打开 QA 审核清单（F2）"
-        >
-          <Icon name="check" size={12} />
-          QA 审核
-        </button>
+        {!production && (
+          <button
+            type="button"
+            className={`titlebar-qa ${qaOpen ? "is-active" : ""}`}
+            onClick={onOpenQa}
+            title="打开 QA 审核清单（F2）"
+          >
+            <Icon name="check" size={12} />
+            QA 审核
+          </button>
+        )}
         <button
           type="button"
           className={`titlebar-btn ${pinned ? "is-active" : ""}`}

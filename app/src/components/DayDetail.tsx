@@ -18,9 +18,11 @@ const endTime = (start: string, minutes: number) => {
 
 export function DayDetail({
   day,
+  production,
   onClose,
 }: {
   day: DayRecord;
+  production: boolean;
   onClose: () => void;
 }) {
   const totals = totalsForDay(day);
@@ -81,9 +83,9 @@ export function DayDetail({
                 <em>%</em>
               </div>
               <div>
-                <span>坐姿达标</span>
-                <b>{totals.posture}</b>
-                <em>%</em>
+                <span>{production ? "平均鼠标频率" : "坐姿达标"}</span>
+                <b>{production ? totals.cpm : totals.posture}</b>
+                <em>{production ? "CPM" : "%"}</em>
               </div>
               <div>
                 <span>平均键盘频率</span>
@@ -117,16 +119,18 @@ export function DayDetail({
                 );
               })}
             </div>
-            <button className="lapse-link" type="button">
-              <span className="lapse-link__thumb">
-                <Icon name="play" size={13} />
-              </span>
-              <span>
-                <b>当日延时摄影</b>
-                <small>00:08 · 已本地合成</small>
-              </span>
-              <Icon name="chevron-right" size={16} />
-            </button>
+            {!production && (
+              <button className="lapse-link" type="button">
+                <span className="lapse-link__thumb">
+                  <Icon name="play" size={13} />
+                </span>
+                <span>
+                  <b>当日延时摄影</b>
+                  <small>00:08 · 已本地合成</small>
+                </span>
+                <Icon name="chevron-right" size={16} />
+              </button>
+            )}
           </>
         )}
       </div>

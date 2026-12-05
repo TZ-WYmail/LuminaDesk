@@ -1,15 +1,52 @@
 {
   "name": "luminadesk-desktop",
   "private": true,
-  "version": "0.1.0",
-  "description": "LuminaDesk desktop review shell",
+  "version": "1.0.0",
+  "description": "LuminaDesk — lightweight desktop focus companion",
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
     "start:x11": "electron --ozone-platform=x11 .",
-    "start:wayland": "electron --ozone-platform=wayland ."
+    "start:wayland": "electron --ozone-platform=wayland .",
+    "start:prod": "LUMINA_MODE=production electron --no-sandbox .",
+    "dist:linux": "electron-builder --linux AppImage --publish never",
+    "dist:dir": "electron-builder --dir --publish never"
   },
   "devDependencies": {
-    "electron": "^33.2.0"
+    "electron": "^33.2.0",
+    "electron-builder": "25.1.8"
+  },
+  "dependencies": {
+    "sql.js": "1.13.0",
+    "uiohook-napi": "1.5.4"
+  },
+  "author": "LuminaDesk",
+  "build": {
+    "appId": "com.luminadesk.desktop",
+    "productName": "LuminaDesk",
+    "copyright": "Copyright © 2026 LuminaDesk",
+    "directories": {
+      "output": "release"
+    },
+    "extraResources": [
+      {
+        "from": "../app/dist",
+        "to": "renderer"
+      }
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "**/*.node"
+    ],
+    "npmRebuild": false,
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Office",
+      "icon": "assets/icon.png",
+      "maintainer": "LuminaDesk <hello@luminadesk.local>",
+      "artifactName": "LuminaDesk-${version}-${arch}.${ext}"
+    }
   }
 }

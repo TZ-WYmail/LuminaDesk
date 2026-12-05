@@ -12,6 +12,17 @@ const {
 } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
+const { Telemetry } = require("./telemetry.cjs");
+const { openStore } = require("./store.cjs");
+
+const productionMode =
+  app.isPackaged || process.env.LUMINA_MODE === "production";
+if (productionMode) {
+  app.setPath("userData", path.join(app.getPath("appData"), "LuminaDesk"));
+}
+const telemetry = new Telemetry();
+let store = null;
+let telemetryTimer = null;
 
 let mainWindow = null;
 let tray = null;
@@ -146,8 +157,11 @@ function createWindow() {
 
   Menu.setApplicationMenu(null);
   mainWindow.setMenuBarVisibility(false);
-  mainWindow.loadFile(path.join(__dirname, "..", "app", "dist", "index.html"), {
-    query: { app: "1" },
+  const rendererPath = app.isPackaged
+    ? path.join(process.resourcesPath, "renderer", "index.html")
+    : path.join(__dirname, "..", "app", "dist", "index.html");
+  mainWindow.loadFile(rendererPath, {
+    query: { app: "1", mode: productionMode ? "production" : "review" },
   });
 
   mainWindow.once("ready-to-show", () => {
@@ -176,7 +190,14 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on("second-instance", showMainWindow);
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+    try {
+      store = await openStore(
+        path.join(app.getPath("userData"), "luminadesk.sqlite"),
+      );
+    } catch (error) {
+      console.warn("Unable to open session store:", error.message);
+    }
     createWindow();
     createTray();
     app.on("activate", () => {
@@ -186,7 +207,12 @@ if (!app.requestSingleInstanceLock()) {
   });
 }
 
-app.on("before-quit", saveWindowState);
+app.on("before-quit", () => {
+  saveWindowState();
+  if (telemetryTimer) clearInterval(telemetryTimer);
+  telemetry.stopHook();
+  store?.close();
+});
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
@@ -324,6 +350,39 @@ ipcMain.handle("window:toggle-maximize", () => {
   if (mainWindow.isMaximized()) mainWindow.unmaximize();
   else mainWindow.maximize();
   return mainWindow.isMaximized();
+});
+
+ipcMain.handle("app:info", () => ({
+  mode: productionMode ? "production" : "review",
+  version: app.getVersion(),
+  platform: process.platform,
+}));
+
+ipcMain.handle("telemetry:start", () => {
+  if (telemetryTimer) clearInterval(telemetryTimer);
+  const result = telemetry.startSession();
+  if (result.ok) {
+    telemetryTimer = setInterval(() => {
+      mainWindow?.webContents.send("telemetry:tick", telemetry.snapshot());
+    }, 1000);
+  }
+  return result;
+});
+
+ipcMain.handle("telemetry:pause", () => telemetry.pause());
+ipcMain.handle("telemetry:resume", () => telemetry.resume());
+ipcMain.handle("telemetry:snapshot", () => telemetry.snapshot());
+ipcMain.handle("telemetry:stop", () => {
+  if (telemetryTimer) clearInterval(telemetryTimer);
+  telemetryTimer = null;
+  return telemetry.stop();
+});
+
+ipcMain.handle("data:list-sessions", () => store?.listSessions() ?? []);
+ipcMain.handle("data:save-session", (_event, session) => {
+  if (!store) return false;
+  store.saveSession(session);
+  return true;
 });
 
 ipcMain.handle("clipboard:write", (_event, text) => {

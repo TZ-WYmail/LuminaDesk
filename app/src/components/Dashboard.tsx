@@ -34,6 +34,7 @@ function compactDuration(minutes: number) {
 export function Dashboard({
   days,
   config,
+  production,
   onChangeConfig,
   onStart,
   onOpenSettings,
@@ -42,6 +43,7 @@ export function Dashboard({
 }: {
   days: DayRecord[];
   config: FocusConfig;
+  production: boolean;
   onChangeConfig: (patch: Partial<FocusConfig>) => void;
   onStart: () => void;
   onOpenSettings: () => void;
@@ -61,11 +63,12 @@ export function Dashboard({
     Math.max(0, ((now.getHours() * 60 + now.getMinutes() - 360) / 1080) * 100),
   );
   const scene = sceneById(config.scene);
+  const emptyYear = days.every((day) => day.minutes === 0);
 
   const selectedCellKey = selectedDay?.key;
   const bestHour = useMemo(() => {
     const sessions = days.slice(-7).flatMap((day) => day.sessions);
-    if (!sessions.length) return "20:00";
+    if (!sessions.length) return null;
     const counts = new Map<number, number>();
     sessions.forEach((session) => {
       const hour = Number(session.start.slice(0, 2));
@@ -108,8 +111,17 @@ export function Dashboard({
               {formatDateCN(today.date)} · {weekdayCN(today.date)}
             </span>
             <span className="streak">
-              <Icon name="flame" size={12} />
-              连续 {streak} 天
+              {streak > 0 ? (
+                <>
+                  <Icon name="flame" size={12} />
+                  连续 {streak} 天
+                </>
+              ) : (
+                <>
+                  <Icon name="sparkles" size={12} />
+                  今天开始
+                </>
+              )}
             </span>
           </div>
           <button
@@ -131,10 +143,18 @@ export function Dashboard({
               YOUR QUIET HOURS
             </span>
             <h1>
-              {greeting(now)}，林深<span className="hello__dot">.</span>
+              {greeting(now)}
+              {production ? "" : "，林深"}
+              <span className="hello__dot">.</span>
             </h1>
             <p>
-              今天有 <b>{formatMinutes(totals.minutes)}</b> 交给了真正重要的事。
+              {emptyYear ? (
+                <>还没有第一段记录。选一个场景，从 25 分钟开始。</>
+              ) : (
+                <>
+                  今天有 <b>{formatMinutes(totals.minutes)}</b> 交给了真正重要的事。
+                </>
+              )}
             </p>
           </div>
 
@@ -169,23 +189,37 @@ export function Dashboard({
                 修正率 {(totals.deleteRate * 100).toFixed(1)}%
               </div>
             </article>
-            <article className="stat stat--spark">
-              <div className="stat__label">
-                <Icon name="posture" size={13} />
-                坐姿达标
-              </div>
-              <div className="stat__value">
-                {totals.posture}
-                <em>%</em>
-              </div>
-              <div className="stat__foot">
-                <Sparkline
-                  data={[62, 68, 66, 74, 79, 76, 84, 88, totals.posture || 80]}
-                  width={58}
-                  height={18}
-                />
-              </div>
-            </article>
+            {production ? (
+              <article className="stat stat--spark">
+                <div className="stat__label">
+                  <Icon name="keyboard" size={13} />
+                  平均 KPM
+                </div>
+                <div className="stat__value">
+                  {totals.kpm || 0}
+                  <em>键/分</em>
+                </div>
+                <div className="stat__foot">CPM {totals.cpm || 0}</div>
+              </article>
+            ) : (
+              <article className="stat stat--spark">
+                <div className="stat__label">
+                  <Icon name="posture" size={13} />
+                  坐姿达标
+                </div>
+                <div className="stat__value">
+                  {totals.posture}
+                  <em>%</em>
+                </div>
+                <div className="stat__foot">
+                  <Sparkline
+                    data={[62, 68, 66, 74, 79, 76, 84, 88, totals.posture || 80]}
+                    width={58}
+                    height={18}
+                  />
+                </div>
+              </article>
+            )}
           </div>
 
           <div className="panel heat-panel">
@@ -199,32 +233,54 @@ export function Dashboard({
                 </h2>
                 <p>
                   {heatTab === "study"
-                    ? `最专注的时段在 ${bestHour} 附近`
+                    ? bestHour
+                      ? `最专注的时段在 ${bestHour} 附近`
+                      : "完成第一段专注后生成"
                     : "键位频次仅计数，不记录任何字符"}
                 </p>
               </div>
-              <div className="seg-tabs" role="tablist" aria-label="热力图类型">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={heatTab === "study"}
-                  className={heatTab === "study" ? "is-active" : ""}
-                  onClick={() => setHeatTab("study")}
-                >
-                  专注
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={heatTab === "input"}
-                  className={heatTab === "input" ? "is-active" : ""}
-                  onClick={() => setHeatTab("input")}
-                >
-                  键盘
-                </button>
-              </div>
+              {!production && (
+                <div className="seg-tabs" role="tablist" aria-label="热力图类型">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={heatTab === "study"}
+                    className={heatTab === "study" ? "is-active" : ""}
+                    onClick={() => setHeatTab("study")}
+                  >
+                    专注
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={heatTab === "input"}
+                    className={heatTab === "input" ? "is-active" : ""}
+                    onClick={() => setHeatTab("input")}
+                  >
+                    键盘
+                  </button>
+                </div>
+              )}
             </div>
-            {heatTab === "study" ? (
+            {production ? (
+              emptyYear ? (
+                <div className="heat-empty">
+                  <span className="heat-empty__icon">
+                    <Icon name="sparkles" size={17} />
+                  </span>
+                  <div>
+                    <b>还没有专注记录</b>
+                    <p>完成第一段 25 分钟专注，这里会点亮第一格。</p>
+                  </div>
+                </div>
+              ) : (
+                <StudyHeatmap
+                  days={days}
+                  selectedKey={selectedCellKey}
+                  onSelect={handleCell}
+                />
+              )
+            ) : heatTab === "study" ? (
               <StudyHeatmap
                 days={days}
                 selectedKey={selectedCellKey}
@@ -388,14 +444,27 @@ export function Dashboard({
             <i />
             {scene.hint}
             <span>
-              {config.scene === "writing"
-                ? "3 分钟滑动均值低于基准 25% 时轻提醒"
-                : config.scene === "reading"
-                  ? "关闭键频提醒，只监测离座与滚动"
-                  : "完全关闭键鼠掉频提醒"}
+              {production
+                ? "真实键鼠频率 · 仅计数，不保存任何字符"
+                : config.scene === "writing"
+                  ? "3 分钟滑动均值低于基准 25% 时轻提醒"
+                  : config.scene === "reading"
+                    ? "关闭键频提醒，只监测离座与滚动"
+                    : "完全关闭键鼠掉频提醒"}
             </span>
           </p>
 
+          {production && (
+            <div className="capture-ready">
+              <span className="capture-ready__dot" />
+              <div>
+                <b>本地记录已就绪</b>
+                <span>全局键鼠计数 · SQLite · 无网络请求</span>
+              </div>
+            </div>
+          )}
+
+          {!production && (
           <div className="toggle-stack">
             <div className="toggle-row">
               <span className="toggle-row__icon">
@@ -426,6 +495,7 @@ export function Dashboard({
               />
             </div>
           </div>
+          )}
 
           <button className="start-btn" type="button" onClick={onStart}>
             <span>开始学习</span>
@@ -445,17 +515,25 @@ export function Dashboard({
       <footer className="widget-foot">
         <span className="privacy-note">
           <i className="privacy-dot" />
-          数据仅存本机 · 无明文字符 · 本地存储
+          {production
+            ? "数据仅存本机 SQLite · 无明文字符 · 无网络请求"
+            : "数据仅存本机 · 无明文字符 · 本地存储"}
         </span>
-        <button type="button" onClick={onPreviewRecap}>
-          <Icon name="sparkles" size={13} />
-          查看 AI 复盘示例
-          <Icon name="chevron-right" size={13} />
-        </button>
+        {!production && (
+          <button type="button" onClick={onPreviewRecap}>
+            <Icon name="sparkles" size={13} />
+            查看 AI 复盘示例
+            <Icon name="chevron-right" size={13} />
+          </button>
+        )}
       </footer>
 
       {selectedDay && (
-        <DayDetail day={selectedDay} onClose={() => setSelectedDay(null)} />
+        <DayDetail
+          day={selectedDay}
+          production={production}
+          onClose={() => setSelectedDay(null)}
+        />
       )}
 
       {overlay}

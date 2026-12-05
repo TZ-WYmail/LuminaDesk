@@ -38,6 +38,7 @@ const params =
     : new URLSearchParams();
 const desktopShell =
   typeof window !== "undefined" && Boolean(window.luminaDesktop?.isDesktop);
+const productionMode = params.get("mode") === "production";
 
 const initialView = (() => {
   const requested = params.get("view");
@@ -74,8 +75,9 @@ export default function App() {
   const [config, setConfig] = useState<FocusConfig>(() =>
     readObject(CONFIG_KEY, DEFAULT_CONFIG),
   );
-  const [baseDays] = useState(() => buildYear(new Date()));
+  const [baseDays] = useState(() => buildYear(new Date(), !productionMode));
   const [added, setAdded] = useState<Session[]>(readSessions);
+  const [remoteSessions, setRemoteSessions] = useState<Session[]>([]);
   const [view, setView] = useState<ViewState>(initialView);
   const [recap, setRecap] = useState<RecapData | null>(() =>
     initialView === "recap" ? createSampleRecap() : null,
@@ -85,9 +87,33 @@ export default function App() {
   const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
 
-  const days = useMemo(() => mergeSessions(baseDays, added), [baseDays, added]);
+  const localSessions = productionMode ? remoteSessions : added;
+  const days = useMemo(
+    () => mergeSessions(baseDays, localSessions),
+    [baseDays, localSessions],
+  );
   const isCompact =
     desktopShell && view === "focus" && settings.compactFocus;
+
+  useEffect(() => {
+    if (!productionMode) return;
+    let alive = true;
+    window.luminaDesktop
+      ?.listSessions()
+      .then((rows) => {
+        if (!alive) return;
+        const sessions = (rows as unknown as Session[]).filter(
+          (row) => row?.dateKey && row?.start && Number.isFinite(row.minutes),
+        );
+        setRemoteSessions(sessions);
+      })
+      .catch(() => {
+        /* keep an empty history if the local database is unavailable */
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const showToast = useCallback((message: string) => {
     setToast({ id: Date.now(), message });
@@ -139,7 +165,7 @@ export default function App() {
   useEffect(() => {
     if (!desktopShell) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "F2" && !isCompact) {
+      if (event.key === "F2" && !isCompact && !productionMode) {
         event.preventDefault();
         setQaOpen((previous) => !previous);
       }
@@ -156,17 +182,28 @@ export default function App() {
   );
 
   const handleFinish: OnFinish = useCallback(
-    ({ elapsedSeconds, plannedSeconds, scene }) => {
+    ({ elapsedSeconds, plannedSeconds, scene, stats }) => {
       window.luminaDesktop?.exitCompact();
-      const nextRecap = createLiveRecap(elapsedSeconds, plannedSeconds, scene);
+      const nextRecap = createLiveRecap(
+        elapsedSeconds,
+        plannedSeconds,
+        scene,
+        new Date(),
+        stats,
+      );
       setRecap(nextRecap);
-      setAdded((previous) => [
-        ...previous,
-        createSessionFromRecap(nextRecap, scene),
-      ]);
+      const session = createSessionFromRecap(nextRecap, scene);
+      if (productionMode) {
+        setRemoteSessions((previous) => [...previous, session]);
+        window.luminaDesktop?.saveSession(session).catch(() => {
+          showToast("本轮记录保存失败 · 请检查本地数据库");
+        });
+      } else {
+        setAdded((previous) => [...previous, session]);
+      }
       setView("recap");
     },
-    [],
+    [showToast],
   );
 
   const startFocus = useCallback(() => {
@@ -213,7 +250,7 @@ export default function App() {
       exportedAt: new Date().toISOString(),
       settings,
       config,
-      sessions: added,
+      sessions: productionMode ? remoteSessions : added,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: "application/json",
@@ -225,7 +262,7 @@ export default function App() {
     anchor.click();
     URL.revokeObjectURL(url);
     showToast("备份已导出 · 原型为明文 JSON");
-  }, [added, config, settings, showToast]);
+  }, [added, config, remoteSessions, settings, showToast]);
 
   const resetSettings = useCallback(() => {
     setSettings(DEFAULT_SETTINGS);
@@ -242,7 +279,11 @@ export default function App() {
       } ${isCompact ? "is-compact" : ""}`}
     >
       {desktopShell && (
-        <DesktopTitleBar qaOpen={qaOpen} onOpenQa={() => setQaOpen(true)} />
+        <DesktopTitleBar
+          production={productionMode}
+          qaOpen={qaOpen}
+          onOpenQa={() => setQaOpen(true)}
+        />
       )}
       <div className="wallpaper" aria-hidden="true">
         <span className="wallpaper__glow wallpaper__glow--one" />
@@ -257,6 +298,7 @@ export default function App() {
           <Dashboard
             days={days}
             config={config}
+            production={productionMode}
             onChangeConfig={(patch) => setConfig((previous) => ({ ...previous, ...patch }))}
             onStart={startFocus}
             onOpenSettings={() => setSettingsOpen(true)}
@@ -265,6 +307,7 @@ export default function App() {
               settingsOpen ? (
                 <SettingsPanel
                   settings={settings}
+                  production={productionMode}
                   onChange={(patch) =>
                     setSettings((previous) => ({ ...previous, ...patch }))
                   }
@@ -289,6 +332,7 @@ export default function App() {
       {view === "focus" && (
         <FocusView
           config={config}
+          production={productionMode}
           compact={isCompact}
           autoSnap={settings.autoSnap}
           onFinish={handleFinish}
@@ -300,6 +344,7 @@ export default function App() {
       {view === "recap" && recap && (
         <Recap
           recap={recap}
+          production={productionMode}
           breakMin={config.breakMin}
           onRest={startRest}
           onClose={closeRecap}
@@ -311,7 +356,7 @@ export default function App() {
         <RestView minutes={config.breakMin} onDone={finishRest} />
       )}
 
-      {desktopShell && qaOpen && (
+      {desktopShell && !productionMode && qaOpen && (
         <QAReview onClose={() => setQaOpen(false)} onToast={showToast} />
       )}
 

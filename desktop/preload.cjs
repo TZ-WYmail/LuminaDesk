@@ -22,4 +22,17 @@ contextBridge.exposeInMainWorld("luminaDesktop", {
   },
   offGhostToggle: () => ipcRenderer.removeAllListeners("ghost:toggle"),
   copyText: (text) => ipcRenderer.invoke("clipboard:write", text),
+  getAppInfo: () => ipcRenderer.invoke("app:info"),
+  startTelemetry: () => ipcRenderer.invoke("telemetry:start"),
+  pauseTelemetry: () => ipcRenderer.invoke("telemetry:pause"),
+  resumeTelemetry: () => ipcRenderer.invoke("telemetry:resume"),
+  snapshotTelemetry: () => ipcRenderer.invoke("telemetry:snapshot"),
+  stopTelemetry: () => ipcRenderer.invoke("telemetry:stop"),
+  onTelemetryTick: (callback) => {
+    ipcRenderer.removeAllListeners("telemetry:tick");
+    ipcRenderer.on("telemetry:tick", (_event, payload) => callback(payload));
+  },
+  offTelemetryTick: () => ipcRenderer.removeAllListeners("telemetry:tick"),
+  listSessions: () => ipcRenderer.invoke("data:list-sessions"),
+  saveSession: (session) => ipcRenderer.invoke("data:save-session", session),
 });

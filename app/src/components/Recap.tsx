@@ -7,12 +7,14 @@ import { FocusScene } from "./FocusScene";
 
 export function Recap({
   recap,
+  production,
   breakMin,
   onRest,
   onClose,
   onToast,
 }: {
   recap: RecapData;
+  production: boolean;
   breakMin: number;
   onRest: () => void;
   onClose: () => void;
@@ -84,9 +86,9 @@ export function Recap({
               <em>%</em>
             </div>
             <div>
-              <span>坐姿达标</span>
-              <b>{recap.postureScore}</b>
-              <em>%</em>
+              <span>{production ? "平均 KPM" : "坐姿达标"}</span>
+              <b>{production ? recap.kpm : recap.postureScore}</b>
+              <em>{production ? "键/分" : "%"}</em>
             </div>
           </div>
 
@@ -106,7 +108,7 @@ export function Recap({
             </div>
           </div>
 
-          <div className="lapse-card">
+          {!production && <div className="lapse-card">
             <div className="lapse-visual">
               <div className="lapse-scene">
                 <span className="lapse-screen lapse-screen--one" />
@@ -138,18 +140,18 @@ export function Recap({
             >
               <Icon name="expand" size={15} />
             </button>
-          </div>
+          </div>}
 
           <div className={`ai-block ${aiReady ? "is-ready" : "is-thinking"}`}>
             <div className="ai-head">
               <span className="ai-head__mark">
                 <Icon name="sparkles" size={14} />
               </span>
-              <b>AI 节奏诊断</b>
+              <b>{production ? "节奏简报" : "AI 节奏诊断"}</b>
               {aiReady ? (
                 <span className="ai-model">
                   <i />
-                  BYOK · 脱敏 JSON
+                  {production ? "本地规则 · 不联网" : "BYOK · 脱敏 JSON"}
                 </span>
               ) : (
                 <span className="ai-model ai-model--thinking">
@@ -162,15 +164,17 @@ export function Recap({
               <>
                 <p className="ai-diagnosis">{recap.diagnosis}</p>
                 <div className="ai-tips">
-                  <div className="ai-tip">
-                    <span className="ai-tip__icon">
-                      <Icon name="posture" size={13} />
-                    </span>
-                    <p>
-                      <b>体态</b>
-                      {recap.postureNote}
-                    </p>
-                  </div>
+                  {!production && (
+                    <div className="ai-tip">
+                      <span className="ai-tip__icon">
+                        <Icon name="posture" size={13} />
+                      </span>
+                      <p>
+                        <b>体态</b>
+                        {recap.postureNote}
+                      </p>
+                    </div>
+                  )}
                   <div className="ai-tip">
                     <span className="ai-tip__icon">
                       <Icon name="arrow-right" size={13} />
