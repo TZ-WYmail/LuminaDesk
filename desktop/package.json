@@ -1,0 +1,15 @@
+{
+  "name": "luminadesk-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "LuminaDesk desktop review shell",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "start:x11": "electron --ozone-platform=x11 .",
+    "start:wayland": "electron --ozone-platform=wayland ."
+  },
+  "devDependencies": {
+    "electron": "^33.2.0"
+  }
+}

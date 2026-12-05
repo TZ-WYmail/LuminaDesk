@@ -174,7 +174,7 @@ export function SettingsPanel({
               <div>
                 <Icon name="database" size={14} />
                 <span>数据存储</span>
-                <b>本机 SQLite</b>
+                <b>本机存储 · 原型</b>
               </div>
             </div>
             <div className="settings-actions">
@@ -196,7 +196,7 @@ export function SettingsPanel({
           <section className="settings-section settings-section--about">
             <div>
               <BrandLine />
-              <span>LuminaDesk 0.1 · 交互原型</span>
+              <span>LuminaDesk 0.1 · 桌面评审版</span>
             </div>
             <button type="button" className="text-btn" onClick={onReset}>
               恢复默认外观

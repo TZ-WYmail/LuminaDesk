@@ -445,7 +445,7 @@ export function Dashboard({
       <footer className="widget-foot">
         <span className="privacy-note">
           <i className="privacy-dot" />
-          数据仅存本机 · 无明文字符 · 本地 SQLite
+          数据仅存本机 · 无明文字符 · 本地存储
         </span>
         <button type="button" onClick={onPreviewRecap}>
           <Icon name="sparkles" size={13} />

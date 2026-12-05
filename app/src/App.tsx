@@ -24,6 +24,8 @@ import { FocusView } from "./components/FocusView";
 import { Recap } from "./components/Recap";
 import { RestView } from "./components/RestView";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { DesktopTitleBar } from "./components/DesktopTitleBar";
+import { QAReview } from "./components/QAReview";
 import { Icon } from "./components/icons";
 
 const SETTINGS_KEY = "luminadesk.settings";
@@ -34,6 +36,9 @@ const params =
   typeof window !== "undefined"
     ? new URLSearchParams(window.location.search)
     : new URLSearchParams();
+const desktopShell =
+  typeof window !== "undefined" && Boolean(window.luminaDesktop?.isDesktop);
+
 const initialView = (() => {
   const requested = params.get("view");
   return requested === "focus" || requested === "recap" || requested === "rest"
@@ -76,6 +81,7 @@ export default function App() {
     initialView === "recap" ? createSampleRecap() : null,
   );
   const [settingsOpen, setSettingsOpen] = useState(params.has("settings"));
+  const [qaOpen, setQaOpen] = useState(params.has("qa"));
   const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
 
@@ -116,6 +122,18 @@ export default function App() {
           ? "本轮复盘 · 澄镜专注"
           : "澄镜专注 · LuminaDesk";
   }, [view]);
+
+  useEffect(() => {
+    if (!desktopShell) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "F2") {
+        event.preventDefault();
+        setQaOpen((previous) => !previous);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   useEffect(
     () => () => {
@@ -202,7 +220,14 @@ export default function App() {
   const still = params.has("still");
 
   return (
-    <div className={`app app--${view} ${still ? "is-still" : ""}`}>
+    <div
+      className={`app app--${view} ${still ? "is-still" : ""} ${
+        desktopShell ? "is-desktop" : ""
+      }`}
+    >
+      {desktopShell && (
+        <DesktopTitleBar qaOpen={qaOpen} onOpenQa={() => setQaOpen(true)} />
+      )}
       <div className="wallpaper" aria-hidden="true">
         <span className="wallpaper__glow wallpaper__glow--one" />
         <span className="wallpaper__glow wallpaper__glow--two" />
@@ -237,7 +262,7 @@ export default function App() {
           />
           <div className="desktop-meta desktop-meta--left">
             <span className="desktop-meta__dot" />
-            交互原型 v0.1 · 历史数据为演示生成
+            桌面评审版 v0.1 · 历史数据为演示生成
           </div>
           <div className="desktop-meta desktop-meta--right">
             {formatDateCN(now)} · 开始学习 → 悬浮胶囊 → AI 复盘
@@ -267,6 +292,10 @@ export default function App() {
 
       {view === "rest" && (
         <RestView minutes={config.breakMin} onDone={finishRest} />
+      )}
+
+      {desktopShell && qaOpen && (
+        <QAReview onClose={() => setQaOpen(false)} onToast={showToast} />
       )}
 
       {toast && (

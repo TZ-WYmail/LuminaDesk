@@ -1,0 +1,102 @@
+import { useState, type PointerEvent as ReactPointerEvent } from "react";
+import { BrandMark, Icon } from "./icons";
+
+export function DesktopTitleBar({
+  qaOpen,
+  onOpenQa,
+}: {
+  qaOpen: boolean;
+  onOpenQa: () => void;
+}) {
+  const api = window.luminaDesktop;
+  const [pinned, setPinned] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  if (!api) return null;
+
+  const onPointerDown = (event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button !== 0) return;
+    if ((event.target as HTMLElement).closest("button")) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    api.dragStart(event.screenX, event.screenY);
+    setDragging(true);
+  };
+
+  const onPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
+    if (!dragging) return;
+    api.dragMove(event.screenX, event.screenY);
+  };
+
+  const finishDrag = () => {
+    if (!dragging) return;
+    api.dragEnd();
+    setDragging(false);
+  };
+
+  return (
+    <header
+      className={`app-titlebar ${dragging ? "is-dragging" : ""}`}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={finishDrag}
+      onPointerCancel={finishDrag}
+      onDoubleClick={(event) => {
+        if (!(event.target as HTMLElement).closest("button")) api.toggleMaximize();
+      }}
+    >
+      <div className="app-titlebar__brand">
+        <BrandMark size={18} />
+        <span>澄镜专注</span>
+        <small>LUMINA DESK</small>
+      </div>
+      <div className="app-titlebar__center">
+        <i />
+        桌面评审版 · QA BUILD 0.1
+      </div>
+      <div className="app-titlebar__actions">
+        <button
+          type="button"
+          className={`titlebar-qa ${qaOpen ? "is-active" : ""}`}
+          onClick={onOpenQa}
+          title="打开 QA 审核清单（F2）"
+        >
+          <Icon name="check" size={12} />
+          QA 审核
+        </button>
+        <button
+          type="button"
+          className={`titlebar-btn ${pinned ? "is-active" : ""}`}
+          title={pinned ? "取消窗口置顶" : "窗口置顶"}
+          aria-pressed={pinned}
+          onClick={async () => setPinned(await api.togglePin())}
+        >
+          <Icon name="pin" size={13} />
+        </button>
+        <button
+          type="button"
+          className="titlebar-btn"
+          title="最小化"
+          onClick={() => api.minimize()}
+        >
+          <Icon name="minus" size={13} />
+        </button>
+        <button
+          type="button"
+          className="titlebar-btn"
+          title="最大化 / 还原"
+          onClick={() => api.toggleMaximize()}
+        >
+          <Icon name="expand" size={12} />
+        </button>
+        <button
+          type="button"
+          className="titlebar-btn titlebar-btn--close"
+          title="关闭"
+          onClick={() => api.close()}
+        >
+          <Icon name="close" size={13} />
+        </button>
+      </div>
+    </header>
+  );
+}

@@ -1,30 +1,30 @@
 # QA 与验收清单
 
-> 适用：`app/` 交互原型（Phase 0）  
-> 目标：保证演示路径稳定、无控制台错误、视觉在常见桌面分辨率下不破版。
+> 适用：`app/` 交互原型 + `desktop/` Electron 评审壳（Phase 0）  
+> 目标：保证桌面评审路径稳定、无控制台错误、视觉在常见窗口尺寸下不破版。  
+> 本轮人工审核请优先使用 [`QA_REVIEW.md`](QA_REVIEW.md) 的 Q1–Q8。
 
 ---
 
-## 1. 启动
+## 1. 启动（桌面评审版）
 
 ```bash
 cd app
 pnpm install
-pnpm dev
-# http://127.0.0.1:5174
-```
-
-生产构建：
-
-```bash
 pnpm build
-pnpm preview
+
+cd ../desktop
+pnpm install
+pnpm exec electron --no-sandbox .
 ```
+
+也可以使用 `desktop/launch.sh`，或系统应用菜单中的「澄镜专注」。
 
 要求：
 
 - Node.js ≥ 20（开发使用 22.23.5）。
 - pnpm ≥ 10（开发使用 12.15.0）。
+- Linux 评审环境使用 `--no-sandbox`；macOS / Windows 使用 `pnpm start`。
 - 首次安装如遇 `ERR_PNPM_IGNORED_BUILDS`，执行 `pnpm approve-builds --all`。
 
 ---
@@ -33,11 +33,12 @@ pnpm preview
 
 | 维度 | 覆盖 |
 | --- | --- |
-| 分辨率 | 1440×900、1280×800、1920×1080；窄屏 860px 单列 |
-| 浏览器 | Chrome/Edge 最新两个大版本；Safari 17+（毛玻璃差异） |
+| 桌面窗口 | 1120×860 默认；最小 980×720；最大化 |
+| 系统 | Windows 10/11、macOS 13+、Linux（评审环境） |
 | 缩放 | 100%、125%、150% |
-| 状态 | 总览、专注、暂停、复盘、休息、设置、日详情 |
+| 状态 | 总览、专注、暂停、复盘、休息、设置、日详情、QA 审核 |
 | 数据 | 空状态、单段、多段、跨午夜（正式版） |
+| 窗口 | 拖动、置顶、最小化、最大化、关闭 |
 | 权限 | 全部拒绝、部分授予（正式版） |
 | 网络 | 在线、断网、超时（正式版） |
 | 输入 | 鼠标、键盘、触控板；拖拽、快捷键 |
@@ -132,8 +133,9 @@ pnpm preview
 4. 坐姿提醒为定时模拟，未接摄像头。
 5. AI 文案为本地模板，不发起网络请求。
 6. 设置/会话存于 localStorage，不等同于 SQLite。
-7. 无 Tauri 壳，无系统权限、托盘、开机自启。
-8. 拖拽吸附仅支持视口边缘，不支持多显示器。
+7. 使用 Electron 评审壳；无 Tauri、无系统权限、托盘、开机自启。
+8. 拖拽吸附仅支持窗口内视口边缘，不支持多显示器/真实桌面悬浮。
+9. 桌面背景为应用内壁纸，不是真正的桌面透明毛玻璃。
 
 ---
 
@@ -152,11 +154,12 @@ pnpm preview
 
 ## 8. 自动化建议
 
-当前原型可用 Playwright 做冒烟：
+桌面评审壳可通过 `--remote-debugging-port=9223` 启动，再用 Playwright `connectOverCDP` 做冒烟：
 
 ```js
 // 伪代码
-await page.goto('/?still=1');
+const browser = await chromium.connectOverCDP('http://127.0.0.1:9223');
+const page = browser.contexts()[0].pages()[0];
 await page.getByRole('button', { name: /开始学习/ }).click();
 await page.getByRole('button', { name: '暂停' }).click();
 await page.getByRole('button', { name: '继续专注' }).click();
