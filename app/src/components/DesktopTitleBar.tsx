@@ -53,7 +53,7 @@ export function DesktopTitleBar({
       </div>
       <div className="app-titlebar__center">
         <i />
-        {production ? "LUMINA DESK 1.0 · MVP" : "桌面评审版 · QA BUILD 0.1"}
+        {production ? "LUMINA DESK 1.1 · MVP" : "桌面评审版 · QA BUILD 0.1"}
       </div>
       <div className="app-titlebar__actions">
         {!production && (

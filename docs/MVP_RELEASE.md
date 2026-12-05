@@ -1,8 +1,8 @@
-# LuminaDesk MVP 1.0 · 发布说明
+# LuminaDesk MVP 1.1 · 发布说明
 
-> 版本：`1.0.0-mvp`  
+> 版本：`1.1.0-mvp`  
 > 形态：Electron 桌面应用（正式候选）  
-> 产物：`desktop/release/LuminaDesk-1.0.0-x86_64.AppImage`（约 112MB）  
+> 产物：`desktop/release/LuminaDesk-1.1.0-x86_64.AppImage`（约 112MB）  
 > 日期：2026-12-05
 
 ---
@@ -19,6 +19,8 @@
 | 本地 SQLite | ✅ | sql.js（SQLite WASM）写入 `~/.config/LuminaDesk/luminadesk.sqlite` |
 | 学习热力图 | ✅ | 32 周真实会话数据；日详情按会话切片 |
 | 单段复盘 | ✅（本地规则） | 真实输入曲线/KPM/修正率；本地规则生成标签与建议，不联网 |
+| 崩溃恢复 | ✅ | 每 30 秒写入 `session-recovery.json`；重启提示合并保存或丢弃 |
+| 真实掉频 | ✅ | 前 5 分钟基准 vs 近 3 分钟均值；低于 25% 且鼠标低活跃时提示 |
 | 托盘 / 单实例 | ✅ | 显示/隐藏/退出；重复启动聚焦已有窗口 |
 | AI / BYOK | ⛔ | 本版不联网，只输出本地简报 |
 | 延时摄影 | ⛔ | V1.5 |
@@ -44,7 +46,7 @@ cd luminadesk/desktop
 或直接运行 AppImage：
 
 ```bash
-./release/LuminaDesk-1.0.0-x86_64.AppImage \
+./release/LuminaDesk-1.1.0-x86_64.AppImage \
   --appimage-extract-and-run --no-sandbox
 ```
 
@@ -81,15 +83,15 @@ pnpm build
 
 ## 4. 与 PRD 的差异
 
-| PRD | MVP 1.0 | 原因 |
+| PRD | MVP 1.1 | 原因 |
 | --- | --- | --- |
-| Tauri 2.0 + Rust | Electron 33 | 当前环境无 Rust/WebKitGTK；先用 Electron 验证真实采集与数据闭环 |
+| Tauri 2.0 + Rust | Electron 33 | 当前环境缺 WebKitGTK 开发头文件；先用 Electron 验证真实采集与数据闭环 |
 | 安装包 < 15MB | AppImage 约 112MB | Electron 运行时体积；迁移 Tauri 后目标 < 15MB |
 | 原生毛玻璃 | CSS 透明 + backdrop-filter | 透明胶囊无法采样桌面做原生模糊；Tauri Vibrancy/Acrylic 解决 |
 | AI 单段复盘 | 本地规则简报 | 未接 BYOK/内置额度；UI 已区分“本地规则 · 不联网” |
 | 延时摄影/坐姿 | 未实现 | V1.5，需要屏幕录制/摄像头权限 |
 | 365 天全年热力图 | 32 周视口 | 原型沿用 32 周；全年可横向滚动在后续版本 |
-| 崩溃恢复 | 窗口状态已恢复；会话级快照未做 | 下一迭代 |
+| AI 复盘 | 本地规则 | BYOK/云端 AI 仍待接入 |
 
 ---
 
@@ -109,7 +111,7 @@ pnpm dist:linux      # electron-builder → release/*.AppImage
 
 ```text
 desktop/release/
-├── LuminaDesk-1.0.0-x86_64.AppImage
+├── LuminaDesk-1.1.0-x86_64.AppImage
 └── linux-unpacked/
 ```
 
@@ -124,14 +126,14 @@ desktop/release/
 - 会话保存：结束一轮 → SQLite 写入 → 重启后今日统计仍为 `1m / 3字 / 7键/分`。
 - 悬浮胶囊：430×172、右下角、置顶、拖拽、贴边、结束恢复 1120×860。
 - AppImage：启动、真实遥测、SQLite 持久化、托盘均验证通过。
+- 恢复流程：注入 20 分钟快照 → 启动提示 → 合并保存 → 复盘与热力图同步。
 - 无控制台错误。
 
 ---
 
 ## 7. 下一步
 
-1. **崩溃恢复**：每 30 秒会话快照，重启合并。
-2. **真实掉频判定**：用 3 分钟 KPM 滑动窗口替代模拟气泡。
-3. **AI BYOK**：脱敏 JSON + 本地规则兜底。
-4. **V1.5**：延时摄影 + 黑名单、端侧坐姿。
-5. **Tauri 迁移**：目标 < 15MB、原生毛玻璃、系统托盘/权限引导。
+1. **AI BYOK**：脱敏 JSON + 本地规则兜底。
+2. **权限引导与跨平台打包**：macOS 辅助功能、Windows 钩子兼容。
+3. **V1.5**：延时摄影 + 黑名单、端侧坐姿。
+4. **Tauri 迁移**：目标 < 15MB、原生毛玻璃、系统托盘/权限引导。当前已安装 Rust 1.100.1 与 Tauri CLI 2.13.0；系统 WebKitGTK 开发头文件仍需 root 安装，详见 `docs/ENVIRONMENT.md`。

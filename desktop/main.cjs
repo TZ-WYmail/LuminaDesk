@@ -23,6 +23,8 @@ if (productionMode) {
 const telemetry = new Telemetry();
 let store = null;
 let telemetryTimer = null;
+let recoveryTimer = null;
+let sessionMeta = null;
 
 let mainWindow = null;
 let tray = null;
@@ -37,6 +39,51 @@ const COMPACT_EXPANDED_HEIGHT = 336;
 
 function windowStatePath() {
   return path.join(app.getPath("userData"), "window-state.json");
+}
+
+function recoveryPath() {
+  return path.join(app.getPath("userData"), "session-recovery.json");
+}
+
+function writeRecoverySnapshot() {
+  if (!productionMode || !telemetry.active) return;
+  try {
+    const payload = {
+      version: 1,
+      startedAt: telemetry.startTime || Date.now(),
+      updatedAt: Date.now(),
+      meta: sessionMeta ?? { scene: "writing", plannedSec: 1500 },
+      summary: telemetry.buildSummary(),
+    };
+    fs.writeFileSync(recoveryPath(), JSON.stringify(payload), "utf8");
+  } catch (error) {
+    console.warn("Unable to write recovery snapshot:", error.message);
+  }
+}
+
+function clearRecoverySnapshot() {
+  try {
+    fs.rmSync(recoveryPath(), { force: true });
+  } catch {
+    /* ignore */
+  }
+}
+
+function readRecoverySnapshot() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(recoveryPath(), "utf8"));
+    if (!parsed?.summary || Date.now() - parsed.updatedAt > 12 * 60 * 60 * 1000) {
+      clearRecoverySnapshot();
+      return null;
+    }
+    if ((parsed.summary.elapsedSec ?? 0) < 60) {
+      clearRecoverySnapshot();
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 function loadWindowState() {
@@ -209,7 +256,9 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on("before-quit", () => {
   saveWindowState();
+  writeRecoverySnapshot();
   if (telemetryTimer) clearInterval(telemetryTimer);
+  if (recoveryTimer) clearInterval(recoveryTimer);
   telemetry.stopHook();
   store?.close();
 });
@@ -358,13 +407,17 @@ ipcMain.handle("app:info", () => ({
   platform: process.platform,
 }));
 
-ipcMain.handle("telemetry:start", () => {
+ipcMain.handle("telemetry:start", (_event, meta) => {
   if (telemetryTimer) clearInterval(telemetryTimer);
+  if (recoveryTimer) clearInterval(recoveryTimer);
+  clearRecoverySnapshot();
+  sessionMeta = meta ?? null;
   const result = telemetry.startSession();
   if (result.ok) {
     telemetryTimer = setInterval(() => {
       mainWindow?.webContents.send("telemetry:tick", telemetry.snapshot());
     }, 1000);
+    recoveryTimer = setInterval(writeRecoverySnapshot, 30_000);
   }
   return result;
 });
@@ -374,8 +427,19 @@ ipcMain.handle("telemetry:resume", () => telemetry.resume());
 ipcMain.handle("telemetry:snapshot", () => telemetry.snapshot());
 ipcMain.handle("telemetry:stop", () => {
   if (telemetryTimer) clearInterval(telemetryTimer);
+  if (recoveryTimer) clearInterval(recoveryTimer);
   telemetryTimer = null;
-  return telemetry.stop();
+  recoveryTimer = null;
+  const summary = telemetry.stop();
+  clearRecoverySnapshot();
+  sessionMeta = null;
+  return summary;
+});
+
+ipcMain.handle("recovery:get", () => readRecoverySnapshot());
+ipcMain.handle("recovery:clear", () => {
+  clearRecoverySnapshot();
+  return true;
 });
 
 ipcMain.handle("data:list-sessions", () => store?.listSessions() ?? []);

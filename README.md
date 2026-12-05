@@ -1,6 +1,6 @@
 # 澄镜专注 · LuminaDesk
 
-> **MVP 1.0 正式候选** · 独立桌面应用 · 真实键鼠遥测 · 本地 SQLite  
+> **MVP 1.1 正式候选** · 独立桌面应用 · 真实键鼠遥测 · 本地 SQLite  
 > Electron 33 · Linux AppImage · 无浏览器页面 · 无网络请求
 
 ![正式版首屏（空库）](design/screenshots/dashboard-prod.webp)
@@ -19,8 +19,10 @@
 | 本地 SQLite | ✅ | sql.js；会话/热力图数据写入本机数据库 |
 | 学习热力图 | ✅ | 32 周真实会话；点击日期查看每段专注 |
 | 单段复盘 | ✅ | 真实输入曲线、KPM/修正率；**本地规则**生成标签与建议 |
+| 崩溃恢复 | ✅ | 每 30 秒写入本机会话快照；重启提示合并/丢弃 |
+| 真实掉频 | ✅ | 前 5 分钟基准 vs 近 3 分钟均值，低于 25% 且鼠标低活跃时轻提醒 |
 | 托盘 / 单实例 | ✅ | 显示/隐藏/退出；重复启动聚焦已有窗口 |
-| AppImage | ✅ | `desktop/release/LuminaDesk-1.0.0-x86_64.AppImage`（约 112MB） |
+| AppImage | ✅ | `desktop/release/LuminaDesk-1.1.0-x86_64.AppImage`（约 112MB） |
 | 延时摄影 / 坐姿 | ⛔ | V1.5 |
 | 云端 AI / 同步 / 小程序 | ⛔ | V2.0 |
 
@@ -45,7 +47,7 @@ cd luminadesk/desktop
 或直接运行：
 
 ```bash
-./release/LuminaDesk-1.0.0-x86_64.AppImage \
+./release/LuminaDesk-1.1.0-x86_64.AppImage \
   --appimage-extract-and-run --no-sandbox
 ```
 
@@ -86,6 +88,8 @@ LUMINA_MODE=production pnpm exec electron --no-sandbox .
 - 有效输入与修正率的估算。
 - 32 周热力图、日详情、真实时段轨迹。
 - 单段复盘的输入曲线与本地规则文案。
+- 每 30 秒会话快照与重启恢复。
+- 真实掉频判定（KPM 基准 + 3 分钟窗口）。
 - 透明胶囊、托盘、单实例、窗口状态。
 
 ### 仍未实现
@@ -93,9 +97,9 @@ LUMINA_MODE=production pnpm exec electron --no-sandbox .
 - 延时摄影、截屏黑名单、FFmpeg 合成。
 - 摄像头坐姿、端侧模型。
 - BYOK / 云端 AI（当前为“本地规则 · 不联网”）。
-- 崩溃恢复的会话快照（窗口状态已恢复）。
+- 更精细的「免打扰 / 离座」判定（当前为 KPM + 鼠标活跃度）。
 - WebDAV/云同步、移动只读端、开机自启。
-- Tauri 原生壳与 < 15MB 安装包（当前 Electron 约 112MB）。
+- Tauri 原生壳与 < 15MB 安装包（当前 Electron 约 112MB；Rust/Tauri CLI 已安装，WebKitGTK 开发头文件仍需 root 安装，见 [`docs/ENVIRONMENT.md`](docs/ENVIRONMENT.md)）。
 
 ---
 
@@ -125,7 +129,7 @@ pnpm dist:linux
 输出：
 
 ```text
-desktop/release/LuminaDesk-1.0.0-x86_64.AppImage
+desktop/release/LuminaDesk-1.1.0-x86_64.AppImage
 desktop/release/linux-unpacked/
 ```
 
@@ -157,6 +161,7 @@ cd desktop
 - [路线图](docs/ROADMAP.md)
 - [设计系统](docs/DESIGN_SYSTEM.md)
 - [工程 QA 清单](docs/QA.md)
+- [开发环境与 Tauri 状态](docs/ENVIRONMENT.md)
 
 ---
 

@@ -57,6 +57,9 @@ export function FocusView({
   }));
   const finishedRef = useRef(false);
   const telemetryStoppedRef = useRef(false);
+  const kpmSamplesRef = useRef<
+    Array<{ t: number; kpm: number; cpm: number }>
+  >([]);
   const lastGhostToggleRef = useRef(0);
   const capsuleRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{
@@ -150,11 +153,16 @@ export function FocusView({
     if (!production || !window.luminaDesktop) return;
     const api = window.luminaDesktop;
     let alive = true;
-    const applySnapshot = (snapshot: {
-      kpm: number;
-      cpm: number;
-    }) => {
+    const applySnapshot = (snapshot: TelemetrySnapshot) => {
       if (!alive) return;
+      kpmSamplesRef.current.push({
+        t: snapshot.elapsedSec,
+        kpm: snapshot.kpm,
+        cpm: snapshot.cpm,
+      });
+      if (kpmSamplesRef.current.length > 2400) {
+        kpmSamplesRef.current = kpmSamplesRef.current.slice(-2400);
+      }
       setTelemetry((previous) => ({
         kpm: snapshot.kpm,
         cpm: snapshot.cpm,
@@ -162,7 +170,12 @@ export function FocusView({
       }));
     };
     api
-      .startTelemetry()
+      .startTelemetry({
+        scene: config.scene,
+        plannedSec: durationSec,
+        timelapse: config.timelapse,
+        posture: config.posture,
+      })
       .then((result) => {
         if (!alive) return;
         if (!result.ok) {
@@ -183,7 +196,14 @@ export function FocusView({
         api.stopTelemetry().catch(() => {});
       }
     };
-  }, [production, onToast]);
+  }, [
+    config.posture,
+    config.scene,
+    config.timelapse,
+    durationSec,
+    onToast,
+    production,
+  ]);
 
   useEffect(() => {
     if (!production) return;
@@ -240,6 +260,30 @@ export function FocusView({
     const timer = window.setTimeout(() => setDrift(true), 36_000);
     return () => window.clearTimeout(timer);
   }, [config.scene, paused, production, snoozed]);
+
+  useEffect(() => {
+    if (!production || config.scene !== "writing" || snoozed || paused || drift) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (snoozed || paused || drift) return;
+      const elapsed = elapsedRef.current;
+      if (elapsed < 300) return;
+      const samples = kpmSamplesRef.current;
+      const baselineSamples = samples.filter((sample) => sample.t <= 300);
+      const recent = samples.filter((sample) => sample.t >= elapsed - 180);
+      if (baselineSamples.length < 30 || recent.length < 60) return;
+      const mean = (values: number[]) =>
+        values.reduce((sum, value) => sum + value, 0) / values.length;
+      const baseline = mean(baselineSamples.map((sample) => sample.kpm));
+      const recentKpm = mean(recent.map((sample) => sample.kpm));
+      const recentCpm = mean(recent.map((sample) => sample.cpm));
+      if (baseline >= 25 && recentKpm < baseline * 0.25 && recentCpm < 3) {
+        setDrift(true);
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [config.scene, drift, paused, production, snoozed]);
 
   const toggleGhost = useCallback(() => {
     const now = Date.now();

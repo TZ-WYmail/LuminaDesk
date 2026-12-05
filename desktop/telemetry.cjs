@@ -257,13 +257,13 @@ class Telemetry {
     return values.map((value) => Number((value / max).toFixed(3)));
   }
 
-  stop() {
+  buildSummary() {
     const snapshot = this.snapshot();
     const charEstimate = Math.round(this.typing / 2.5);
     const netInput = Math.max(0, charEstimate - this.deletes);
     const deleteRate =
       this.deletes / Math.max(1, charEstimate + this.deletes);
-    const summary = {
+    return {
       ...snapshot,
       active: false,
       paused: false,
@@ -273,6 +273,10 @@ class Telemetry {
       deleteRate: Number(deleteRate.toFixed(3)),
       curve: this.curve(),
     };
+  }
+
+  stop() {
+    const summary = this.buildSummary();
     this.active = false;
     this.paused = false;
     this.stopHook();

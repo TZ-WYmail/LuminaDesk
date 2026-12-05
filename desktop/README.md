@@ -11,7 +11,7 @@
 `launch-prod.sh` 优先执行：
 
 ```text
-release/LuminaDesk-1.0.0-x86_64.AppImage
+release/LuminaDesk-1.1.0-x86_64.AppImage
 ```
 
 本机未安装 FUSE，使用 `--appimage-extract-and-run --no-sandbox`。  
@@ -45,7 +45,7 @@ pnpm dist:linux
 
 ## 正式模式
 
-- 标题栏「LUMINA DESK 1.0 · MVP」，无 QA / 示例入口。
+- 标题栏「LUMINA DESK 1.1 · MVP」，无 QA / 示例入口。
 - 真实全局键鼠计数（Linux X11/XWayland），60 秒 KPM/CPM。
 - 会话写入 `~/.config/LuminaDesk/luminadesk.sqlite`。
 - 本地规则复盘，不联网。

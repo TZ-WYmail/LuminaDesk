@@ -2,7 +2,7 @@
 set -euo pipefail
 
 DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-APPIMAGE="$DIR/release/LuminaDesk-1.0.0-x86_64.AppImage"
+APPIMAGE="$DIR/release/LuminaDesk-1.1.0-x86_64.AppImage"
 
 if [ -x "$APPIMAGE" ]; then
   exec "$APPIMAGE" --appimage-extract-and-run --no-sandbox

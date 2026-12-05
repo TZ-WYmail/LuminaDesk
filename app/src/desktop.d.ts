@@ -20,13 +20,20 @@ declare global {
       offGhostToggle: () => void;
       copyText: (text: string) => Promise<boolean>;
       getAppInfo: () => Promise<{ mode: "production" | "review"; version: string; platform: string }>;
-      startTelemetry: () => Promise<{ ok: boolean; snapshot: TelemetrySnapshot }>;
+      startTelemetry: (meta: {
+        scene: string;
+        plannedSec: number;
+        timelapse: boolean;
+        posture: boolean;
+      }) => Promise<{ ok: boolean; snapshot: TelemetrySnapshot }>;
       pauseTelemetry: () => Promise<TelemetrySnapshot>;
       resumeTelemetry: () => Promise<TelemetrySnapshot>;
       snapshotTelemetry: () => Promise<TelemetrySnapshot>;
       stopTelemetry: () => Promise<TelemetrySummary>;
       onTelemetryTick: (callback: (payload: TelemetrySnapshot) => void) => void;
       offTelemetryTick: () => void;
+      getRecovery: () => Promise<RecoveryRecord | null>;
+      clearRecovery: () => Promise<boolean>;
       listSessions: () => Promise<Array<Record<string, unknown>>>;
       saveSession: (session: unknown) => Promise<boolean>;
     };
@@ -43,6 +50,19 @@ declare global {
     deleteCount: number;
     clickCount: number;
     wheelCount: number;
+  }
+
+  interface RecoveryRecord {
+    version: number;
+    startedAt: number;
+    updatedAt: number;
+    meta: {
+      scene: string;
+      plannedSec: number;
+      timelapse: boolean;
+      posture: boolean;
+    };
+    summary: TelemetrySummary;
   }
 
   interface TelemetrySummary extends TelemetrySnapshot {

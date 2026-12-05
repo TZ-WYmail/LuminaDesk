@@ -203,7 +203,7 @@ export function SettingsPanel({
             <div>
               <BrandLine />
               <span>
-                {production ? "LuminaDesk 1.0 · MVP" : "LuminaDesk 0.1 · 桌面评审版"}
+                {production ? "LuminaDesk 1.1 · MVP" : "LuminaDesk 0.1 · 桌面评审版"}
               </span>
             </div>
             <button type="button" className="text-btn" onClick={onReset}>

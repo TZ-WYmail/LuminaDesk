@@ -3,6 +3,7 @@ import type {
   FocusConfig,
   OnFinish,
   RecapData,
+  SceneId,
   Session,
   Settings,
   ViewState,
@@ -26,6 +27,7 @@ import { RestView } from "./components/RestView";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { DesktopTitleBar } from "./components/DesktopTitleBar";
 import { QAReview } from "./components/QAReview";
+import { RecoveryPrompt } from "./components/RecoveryPrompt";
 import { Icon } from "./components/icons";
 
 const SETTINGS_KEY = "luminadesk.settings";
@@ -78,6 +80,7 @@ export default function App() {
   const [baseDays] = useState(() => buildYear(new Date(), !productionMode));
   const [added, setAdded] = useState<Session[]>(readSessions);
   const [remoteSessions, setRemoteSessions] = useState<Session[]>([]);
+  const [recovery, setRecovery] = useState<RecoveryRecord | null>(null);
   const [view, setView] = useState<ViewState>(initialView);
   const [recap, setRecap] = useState<RecapData | null>(() =>
     initialView === "recap" ? createSampleRecap() : null,
@@ -109,6 +112,22 @@ export default function App() {
       })
       .catch(() => {
         /* keep an empty history if the local database is unavailable */
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!productionMode) return;
+    let alive = true;
+    window.luminaDesktop
+      ?.getRecovery()
+      .then((data) => {
+        if (alive && data) setRecovery(data);
+      })
+      .catch(() => {
+        /* no recovery available */
       });
     return () => {
       alive = false;
@@ -180,6 +199,45 @@ export default function App() {
     },
     [],
   );
+
+  const saveRecovery = useCallback(() => {
+    if (!recovery) return;
+    const sceneId = recovery.meta.scene as SceneId;
+    const recap = createLiveRecap(
+      recovery.summary.elapsedSec,
+      recovery.meta.plannedSec,
+      sceneId,
+      new Date(),
+      {
+        netInput: recovery.summary.netInput,
+        deleteRate: recovery.summary.deleteRate,
+        kpm: recovery.summary.kpm,
+        cpm: recovery.summary.cpm,
+        curve: recovery.summary.curve,
+      },
+    );
+    const session = createSessionFromRecap(recap, sceneId);
+    const started = new Date(recovery.startedAt);
+    session.dateKey = dateKey(started);
+    session.start = `${String(started.getHours()).padStart(2, "0")}:${String(
+      started.getMinutes(),
+    ).padStart(2, "0")}`;
+    setRemoteSessions((previous) => [...previous, session]);
+    window.luminaDesktop?.saveSession(session).catch(() => {
+      showToast("恢复记录保存失败 · 请检查本地数据库");
+    });
+    window.luminaDesktop?.clearRecovery();
+    setRecovery(null);
+    setRecap(recap);
+    setView("recap");
+    showToast("未完成记录已合并 · 已生成本轮复盘");
+  }, [recovery, showToast]);
+
+  const discardRecovery = useCallback(() => {
+    window.luminaDesktop?.clearRecovery();
+    setRecovery(null);
+    showToast("已丢弃未完成的专注记录");
+  }, [showToast]);
 
   const handleFinish: OnFinish = useCallback(
     ({ elapsedSeconds, plannedSeconds, scene, stats }) => {
@@ -354,6 +412,14 @@ export default function App() {
 
       {view === "rest" && (
         <RestView minutes={config.breakMin} onDone={finishRest} />
+      )}
+
+      {productionMode && recovery && (
+        <RecoveryPrompt
+          recovery={recovery}
+          onSave={saveRecovery}
+          onDiscard={discardRecovery}
+        />
       )}
 
       {desktopShell && !productionMode && qaOpen && (
