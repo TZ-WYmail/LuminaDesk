@@ -92,6 +92,8 @@ pnpm preview
 
 ## 界面
 
+![四态速览：总览、专注、复盘、设置](design/screenshots/overview.webp)
+
 | 总览 | 专注胶囊 |
 | --- | --- |
 | ![总览](design/screenshots/dashboard.webp) | ![专注](design/screenshots/focus.webp) |
