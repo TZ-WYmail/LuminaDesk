@@ -1,0 +1,42 @@
+name: Staging
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Staging AppImages
+    runs-on: ubuntu-24.04
+    environment: staging
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-linux
+      - name: Install dependencies
+        run: |
+          pnpm --dir app install --frozen-lockfile
+          pnpm --dir desktop install --frozen-lockfile
+          cargo install tauri-cli --version 2.13.0 --locked
+      - name: Build staging AppImages
+        env:
+          LUMINA_ENV: staging
+        run: |
+          cargo tauri build --ci --config src-tauri/tauri.staging.conf.json --bundles appimage -- --locked
+          pnpm --dir desktop dist:staging
+      - name: Collect and verify staging assets
+        run: |
+          version="$(node scripts/set-version.mjs --check)"
+          bash scripts/collect-release-assets.sh staging "$version" src-tauri/target/release/bundle "$RUNNER_TEMP/lumina-staging"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lumina-staging
+          path: ${{ runner.temp }}/lumina-staging/
+          if-no-files-found: error

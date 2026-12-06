@@ -1,3 +1,4 @@
+import { appLabel, ghostShortcut } from "../lib/buildInfo";
 import {
   useCallback,
   useEffect,
@@ -285,6 +286,7 @@ export function TimerWidget() {
                   : `澄镜计时 · ${scene.name}`}
             </span>
             <em className="tw-pin-badge">置顶</em>
+            {appLabel && <span className="build-label">{appLabel}</span>}
           </div>
 
           <div className="tw-head-actions">
@@ -305,7 +307,7 @@ export function TimerWidget() {
                 type="button"
                 className={`tw-icon-btn ${state.ghost ? "is-active" : ""}`}
                 onClick={() => void window.luminaDesktop?.setGhost?.(!state.ghost)}
-                title="鼠标穿透 (Alt+Shift+G)"
+                title={`鼠标穿透 (${ghostShortcut})`}
                 aria-label="切换鼠标穿透"
               >
                 <Icon name="eye" size={14} />

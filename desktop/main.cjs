@@ -15,11 +15,44 @@ const fs = require("node:fs");
 const { Telemetry } = require("./telemetry.cjs");
 const { openStore } = require("./store.cjs");
 
-const productionMode =
-  app.isPackaged || process.env.LUMINA_MODE === "production";
-if (productionMode) {
-  app.setPath("userData", path.join(app.getPath("appData"), "LuminaDesk"));
+const buildEnvironments = {
+  development: {
+    productName: "LuminaDesk Dev",
+    folder: "LuminaDesk-Dev",
+    database: "luminadesk-dev.sqlite",
+    renderer: "dist-dev",
+    ghostShortcut: "Alt+Shift+D",
+  },
+  staging: {
+    productName: "LuminaDesk Staging",
+    folder: "LuminaDesk-Staging",
+    database: "luminadesk-staging.sqlite",
+    renderer: "dist-staging",
+    ghostShortcut: "Alt+Shift+S",
+  },
+  production: {
+    productName: "LuminaDesk",
+    folder: "LuminaDesk",
+    database: "luminadesk.sqlite",
+    renderer: "dist",
+    ghostShortcut: "Alt+Shift+G",
+  },
+};
+const environment = app.isPackaged
+  ? (require("./package.json").luminaEnvironment ?? "production")
+  : (process.env.LUMINA_ENV ?? "development");
+if (!Object.hasOwn(buildEnvironments, environment)) {
+  throw new Error(`Unknown LuminaDesk environment: ${environment}`);
 }
+const build = buildEnvironments[environment];
+const productionMode =
+  environment !== "development" || process.env.LUMINA_MODE === "production";
+const windowTitle = `澄镜专注 · ${build.productName}`;
+const userData = path.join(app.getPath("appData"), build.folder);
+fs.mkdirSync(userData, { recursive: true });
+app.setName(build.productName);
+app.setPath("userData", userData);
+app.setPath("sessionData", userData);
 const telemetry = new Telemetry();
 let store = null;
 let telemetryTimer = null;
@@ -154,7 +187,7 @@ function createTray() {
       path.join(__dirname, "assets", "tray.png"),
     );
     tray = new Tray(image);
-    tray.setToolTip("澄镜专注 · LuminaDesk");
+    tray.setToolTip(windowTitle);
     tray.setContextMenu(
       Menu.buildFromTemplate([
         { label: "显示澄镜专注", click: showMainWindow },
@@ -191,7 +224,7 @@ function createWindow() {
     transparent: true,
     backgroundColor: "#00000000",
     hasShadow: true,
-    title: "澄镜专注 · LuminaDesk",
+    title: windowTitle,
     icon: path.join(__dirname, "assets", "icon.png"),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -206,7 +239,7 @@ function createWindow() {
   mainWindow.setMenuBarVisibility(false);
   const rendererPath = app.isPackaged
     ? path.join(process.resourcesPath, "renderer", "index.html")
-    : path.join(__dirname, "..", "app", "dist", "index.html");
+    : path.join(__dirname, "..", "app", build.renderer, "index.html");
   mainWindow.loadFile(rendererPath, {
     query: { app: "1", mode: productionMode ? "production" : "review" },
   });
@@ -240,7 +273,7 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     try {
       store = await openStore(
-        path.join(app.getPath("userData"), "luminadesk.sqlite"),
+        path.join(userData, build.database),
       );
     } catch (error) {
       console.warn("Unable to open session store:", error.message);
@@ -336,7 +369,7 @@ function enterCompact() {
     height: COMPACT_HEIGHT,
   });
   try {
-    globalShortcut.register("Alt+Shift+G", () => {
+    globalShortcut.register(build.ghostShortcut, () => {
       mainWindow?.webContents.send("ghost:toggle");
     });
   } catch {
@@ -353,7 +386,7 @@ function exitCompact() {
   } catch {
     /* ignore */
   }
-  globalShortcut.unregister("Alt+Shift+G");
+  globalShortcut.unregister(build.ghostShortcut);
   mainWindow.setResizable(true);
   mainWindow.setMinimumSize(1000, 700);
   mainWindow.setSkipTaskbar(false);

@@ -22,6 +22,7 @@ import {
   readStoredSettings,
   SETTINGS_STORAGE_KEY,
 } from "./lib/data";
+import { withBuildLabel } from "./lib/buildInfo";
 import { Dashboard } from "./components/Dashboard";
 import { FocusView } from "./components/FocusView";
 import { Recap } from "./components/Recap";
@@ -299,12 +300,13 @@ export default function App() {
   }, [added]);
 
   useEffect(() => {
-    document.title =
+    const title =
       view === "focus"
         ? "专注中 · 澄镜专注"
         : view === "recap"
           ? "本轮复盘 · 澄镜专注"
           : "澄镜专注 · LuminaDesk";
+    document.title = withBuildLabel(title);
   }, [view]);
 
   useEffect(() => {

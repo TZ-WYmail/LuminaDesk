@@ -1,3 +1,4 @@
+import { appLabel } from "../lib/buildInfo";
 import {
   useCallback,
   useEffect,
@@ -292,6 +293,7 @@ export function DesktopWidget() {
             </div>
           </div>
           <div className="dw-head-right">
+            {appLabel && <span className="build-label">{appLabel}</span>}
             <span className="dw-streak">
               {streak > 0 ? (
                 <>

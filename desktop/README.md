@@ -20,17 +20,17 @@ release/LuminaDesk-1.1.0-x86_64.AppImage
 开发态生产 UI：
 
 ```bash
-cd ../app && pnpm build
-LUMINA_MODE=production pnpm exec electron --no-sandbox .
+pnpm --dir ../app build:dev
+pnpm start:prod
 ```
 
 ## 构建 AppImage
 
 ```bash
-cd ../app && pnpm build
-cd ../desktop
-pnpm install
+pnpm --dir ../app install --frozen-lockfile
+pnpm install --frozen-lockfile
 pnpm dist:linux
+pnpm dist:staging
 ```
 
 ## 评审模式
@@ -39,17 +39,17 @@ pnpm dist:linux
 ./launch.sh
 ```
 
-- 标题栏显示「桌面评审版 · QA BUILD 0.1」。
+- 标题栏显示「桌面评审版 · DEV」。
 - `F2` / 「QA 审核」打开 Q1–Q8 清单。
 - 使用演示数据，便于 UI 评审。
 
 ## 正式模式
 
-- 标题栏「LUMINA DESK 1.1 · MVP」，无 QA / 示例入口。
+- 标题栏「LUMINA DESK 1.1.0 · MVP」，无 QA / 示例入口。
 - 真实全局键鼠计数（Linux X11/XWayland），60 秒 KPM/CPM。
 - 会话写入 `~/.config/LuminaDesk/luminadesk.sqlite`。
 - 本地规则复盘，不联网。
-- 透明胶囊、托盘、单实例、窗口位置记忆。
+- 透明胶囊、托盘、单实例、窗口位置记忆。Staging 和本地开发各有独立的数据目录，详见[发布手册](../docs/RELEASE_MANUAL.md)。
 
 ## 文件
 

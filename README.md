@@ -46,7 +46,7 @@ Tauri 版已安装到本机，应用菜单显示 **「澄镜专注」**。迁移
 | 全局键鼠计数 | ✅ `rdev` | ✅ `uiohook` | 只读 keycode，不读字符 |
 | KPM / CPM | ✅ | ✅ | 最近 60 秒滑动窗口；结束时按有效时长计算真实均值 |
 | 有效输入估算 | ✅ | ✅ | 2.5 键/字，扣除删除 |
-| 本地 SQLite | ✅ `rusqlite` | ✅ `sql.js` | 两个版本共用同一数据库 |
+| 本地 SQLite | ✅ `rusqlite` | ✅ `sql.js` | 同一环境内共用数据库 |
 | 32 周热力图 / 日详情 | ✅ | ✅ | 真实会话 |
 | 本地规则复盘 | ✅ | ✅ | 不联网；基于真实输入曲线切片分析 |
 | 崩溃恢复（30 秒快照） | ✅ | ✅ | 重启合并/丢弃 |
@@ -108,7 +108,7 @@ AppImage：`desktop/release/LuminaDesk-1.1.0-x86_64.AppImage`（112MB）。
 
 ## 数据与隐私
 
-- 数据库：`~/.config/LuminaDesk/luminadesk.sqlite`（Tauri / Electron 共用）
+- 正式版数据库位于 `~/.config/LuminaDesk/luminadesk.sqlite`。开发版和验收版使用独立目录与 SQLite 文件，详见发布手册。
 - 键盘：仅 keycode + 时间；不读取字符、输入法候选、剪贴板、窗口标题。
 - 网络：本版不发起任何网络请求。
 - 字符数为估算：中文默认 2.5 键/字，英文会低估。
@@ -121,8 +121,7 @@ AppImage：`desktop/release/LuminaDesk-1.1.0-x86_64.AppImage`（112MB）。
 ### Tauri
 
 ```bash
-cd app && pnpm build
-cd ../src-tauri
+pnpm --dir app install --frozen-lockfile
 cargo tauri build --bundles deb
 ```
 
@@ -136,9 +135,9 @@ src-tauri/target/release/luminadesk
 ### Electron
 
 ```bash
-cd app && pnpm build
-cd ../desktop
-pnpm dist:linux
+pnpm --dir app install --frozen-lockfile
+pnpm --dir desktop install --frozen-lockfile
+pnpm --dir desktop dist:linux
 ```
 
 ---

@@ -1,0 +1,11 @@
+{
+  "productName": "LuminaDesk Dev",
+  "identifier": "com.luminadesk.desktop.dev",
+  "build": {
+    "beforeBuildCommand": "pnpm --dir app build:dev",
+    "frontendDist": "../app/dist-dev"
+  },
+  "bundle": {
+    "active": false
+  }
+}

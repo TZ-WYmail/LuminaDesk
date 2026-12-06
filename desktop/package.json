@@ -9,8 +9,9 @@
     "start:x11": "electron --ozone-platform=x11 .",
     "start:wayland": "electron --ozone-platform=wayland .",
     "start:prod": "LUMINA_MODE=production electron --no-sandbox .",
-    "dist:linux": "electron-builder --linux AppImage --publish never",
-    "dist:dir": "electron-builder --dir --publish never"
+    "dist:linux": "pnpm --dir ../app build:prod && electron-builder --linux AppImage --publish never",
+    "dist:dir": "pnpm --dir ../app build:prod && electron-builder --dir --publish never",
+    "dist:staging": "pnpm --dir ../app build:staging && electron-builder --linux AppImage --config electron-builder.staging.yml --publish never"
   },
   "devDependencies": {
     "electron": "^33.2.0",
@@ -20,33 +21,5 @@
     "sql.js": "1.13.0",
     "uiohook-napi": "1.5.4"
   },
-  "author": "LuminaDesk",
-  "build": {
-    "appId": "com.luminadesk.desktop",
-    "productName": "LuminaDesk",
-    "copyright": "Copyright © 2026 LuminaDesk",
-    "directories": {
-      "output": "release"
-    },
-    "extraResources": [
-      {
-        "from": "../app/dist",
-        "to": "renderer"
-      }
-    ],
-    "asar": true,
-    "asarUnpack": [
-      "**/*.node"
-    ],
-    "npmRebuild": false,
-    "linux": {
-      "target": [
-        "AppImage"
-      ],
-      "category": "Office",
-      "icon": "assets/icon.png",
-      "maintainer": "LuminaDesk <hello@luminadesk.local>",
-      "artifactName": "LuminaDesk-${version}-${arch}.${ext}"
-    }
-  }
+  "author": "LuminaDesk"
 }

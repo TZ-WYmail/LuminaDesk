@@ -1,6 +1,8 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+const SCHEMA_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,10 +27,18 @@ pub fn open_store(path: &Path) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let connection = Connection::open(path).map_err(|error| error.to_string())?;
-    connection
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS sessions (
+    let mut connection = Connection::open(path).map_err(|error| error.to_string())?;
+    let migration = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    let version: i64 = migration
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    match version {
+        0 => {
+            migration
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 date_key TEXT NOT NULL,
                 start_clock TEXT NOT NULL,
@@ -44,8 +54,16 @@ pub fn open_store(path: &Path) -> Result<Connection, String> {
                 tag TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_date ON sessions(date_key);",
-        )
-        .map_err(|error| error.to_string())?;
+                )
+                .map_err(|error| error.to_string())?;
+            migration
+                .pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(|error| error.to_string())?;
+        }
+        SCHEMA_VERSION => {}
+        _ => return Err(format!("Unsupported database schema version {version}")),
+    }
+    migration.commit().map_err(|error| error.to_string())?;
     Ok(connection)
 }
 

@@ -1,3 +1,4 @@
+import { appLabel, appVersion } from "../lib/buildInfo";
 import { useState, type PointerEvent as ReactPointerEvent } from "react";
 import { BrandMark, Icon } from "./icons";
 
@@ -55,7 +56,8 @@ export function DesktopTitleBar({
       </div>
       <div className="app-titlebar__center">
         <i />
-        {production ? "LUMINA DESK 1.1 · MVP" : "桌面评审版 · QA BUILD 0.1"}
+        {production ? `LUMINA DESK ${appVersion} · MVP` : "桌面评审版"}
+        {appLabel && <span className="build-label">{appLabel}</span>}
       </div>
       <div className="app-titlebar__actions">
         {!production && (

@@ -1,16 +1,23 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
+const SCHEMA_VERSION = 1;
+
 async function openStore(dbPath) {
   const initSqlJs = require("sql.js/dist/sql-asm.js");
   const SQL = await initSqlJs();
-  let db;
+  let existingData;
   try {
-    db = new SQL.Database(fs.readFileSync(dbPath));
-  } catch {
-    db = new SQL.Database();
+    existingData = fs.readFileSync(dbPath);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
   }
-  db.run(`
+  const db = new SQL.Database(existingData);
+  try {
+    const version = db.exec("PRAGMA user_version")[0].values[0][0];
+    if (version === 0) {
+      db.run(`
+    BEGIN;
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
       date_key TEXT NOT NULL,
@@ -27,21 +34,37 @@ async function openStore(dbPath) {
       tag TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_sessions_date ON sessions(date_key);
-  `);
-  return new Store(db, dbPath);
+    PRAGMA user_version = ${SCHEMA_VERSION};
+    COMMIT;
+      `);
+    } else if (version !== SCHEMA_VERSION) {
+      throw new Error(`Unsupported database schema version ${version}`);
+    }
+    const store = new Store(db, dbPath);
+    if (version === 0) store.persist();
+    return store;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 class Store {
   constructor(db, dbPath) {
     this.db = db;
     this.dbPath = dbPath;
-    this.persist();
   }
 
   persist() {
     const data = Buffer.from(this.db.export());
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-    fs.writeFileSync(this.dbPath, data);
+    const temporaryPath = `${this.dbPath}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temporaryPath, data);
+      fs.renameSync(temporaryPath, this.dbPath);
+    } finally {
+      fs.rmSync(temporaryPath, { force: true });
+    }
   }
 
   listSessions() {
@@ -110,12 +133,7 @@ class Store {
   }
 
   close() {
-    try {
-      this.persist();
-      this.db.close();
-    } catch {
-      /* ignore */
-    }
+    this.db.close();
   }
 }
 

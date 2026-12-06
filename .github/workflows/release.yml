@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      channel: ${{ steps.tag.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - name: Verify release tag
+        id: tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: bash scripts/verify-release-tag.sh "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+  staging:
+    needs: validate
+    if: needs.validate.outputs.channel == 'staging'
+    uses: ./.github/workflows/staging.yml
+
+  build:
+    name: Production Linux packages
+    needs: validate
+    if: needs.validate.outputs.channel == 'production'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-linux
+      - name: Install dependencies
+        run: |
+          pnpm --dir app install --frozen-lockfile
+          pnpm --dir desktop install --frozen-lockfile
+          cargo install tauri-cli --version 2.13.0 --locked
+      - name: Build production packages
+        env:
+          LUMINA_ENV: production
+        run: |
+          cargo tauri build --ci --bundles deb,appimage -- --locked
+          pnpm --dir desktop dist:linux
+      - name: Collect and verify release assets
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: bash scripts/collect-release-assets.sh production "$RELEASE_VERSION" src-tauri/target/release/bundle "$RUNNER_TEMP/lumina-production"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lumina-production
+          path: ${{ runner.temp }}/lumina-production/
+          if-no-files-found: error
+
+  draft:
+    name: Create draft GitHub Release
+    needs: build
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lumina-production
+          path: ${{ runner.temp }}/lumina-production
+      - name: Verify assets and create draft
+        working-directory: ${{ runner.temp }}/lumina-production
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum -c SHA256SUMS
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "A release already exists for $RELEASE_TAG."
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --draft --verify-tag \
+            --title "LuminaDesk $RELEASE_TAG" --generate-notes \
+            *.deb *.AppImage SHA256SUMS

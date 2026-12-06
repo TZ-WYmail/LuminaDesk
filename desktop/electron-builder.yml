@@ -1,0 +1,10 @@
+extends: ./electron-builder.base.yml
+appId: com.luminadesk.desktop
+productName: LuminaDesk
+directories:
+  output: release
+extraResources:
+  - from: ../app/dist
+    to: renderer
+linux:
+  artifactName: LuminaDesk-${version}-${arch}.${ext}

@@ -1,12 +1,15 @@
 {
-  "name": "luminadesk-prototype",
+  "name": "luminadesk",
   "private": true,
   "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5174",
-    "build": "tsc --noEmit && vite build",
-    "preview": "vite preview --host 127.0.0.1 --port 4174"
+    "build": "pnpm build:prod",
+    "preview": "vite preview --host 127.0.0.1 --port 4174",
+    "build:dev": "tsc --noEmit && vite build --mode development",
+    "build:staging": "tsc --noEmit && vite build --mode staging",
+    "build:prod": "tsc --noEmit && vite build --mode production"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

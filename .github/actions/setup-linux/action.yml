@@ -1,0 +1,25 @@
+name: Setup LuminaDesk for Linux
+description: Install the pinned JavaScript tools and Tauri system dependencies
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version-file: .nvmrc
+        cache: pnpm
+        cache-dependency-path: |
+          app/pnpm-lock.yaml
+          desktop/pnpm-lock.yaml
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: src-tauri -> target
+    - name: Install Linux dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+          librsvg2-dev libx11-dev libxi-dev libxtst-dev libxdo-dev libdbus-1-dev \
+          libfuse2t64 patchelf

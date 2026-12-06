@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod environment;
 mod store;
 mod telemetry;
 mod wallpaper;
@@ -234,16 +235,6 @@ struct AppState {
     hook_started: AtomicBool,
     exiting: AtomicBool,
     data_dir: PathBuf,
-}
-
-fn lumina_data_dir() -> PathBuf {
-    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(config).join("LuminaDesk");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".config").join("LuminaDesk");
-    }
-    PathBuf::from("LuminaDesk")
 }
 
 fn now_ms() -> u128 {
@@ -1482,6 +1473,8 @@ fn main() {
     if std::env::var_os("GDK_BACKEND").is_none() {
         std::env::set_var("GDK_BACKEND", "x11");
     }
+    let mut context = tauri::generate_context!();
+    let environment = environment::Environment::configure(&mut context);
     let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
         .with_handler(|app, _shortcut, event| {
             if event.state() == ShortcutState::Pressed {
@@ -1496,16 +1489,15 @@ fn main() {
         .build();
 
     tauri::Builder::default()
-        .plugin(shortcut_plugin)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(state) = app.try_state::<AppState>() {
                 place_desktop_widgets(app, &state, false);
             }
         }))
-        .setup(|app| {
-            let data_dir = lumina_data_dir();
-            fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
-            let connection = store::open_store(&data_dir.join("luminadesk.sqlite"))
+        .plugin(shortcut_plugin)
+        .setup(move |app| {
+            let data_dir = environment.data_dir();
+            let connection = store::open_store(&data_dir.join(environment.database))
                 .map_err(|error| error.to_string())?;
             let layout = load_layout(&data_dir);
             let config = load_config(&data_dir);
@@ -1533,13 +1525,19 @@ fn main() {
                 place_desktop_widgets(app.handle(), &state, false);
             }
 
-            if let Err(error) = app.global_shortcut().register("Alt+Shift+G") {
+            if let Err(error) = app.global_shortcut().register(environment.ghost_shortcut) {
                 eprintln!("global shortcut registration failed: {error}");
             }
 
             let show = MenuItem::with_id(app, "show", "打开完整界面", true, None::<&str>)?;
             let hide = MenuItem::with_id(app, "hide", "收起完整界面", true, None::<&str>)?;
-            let ghost = MenuItem::with_id(app, "ghost", "切换计时器穿透 (Alt+Shift+G)", true, None::<&str>)?;
+            let ghost = MenuItem::with_id(
+                app,
+                "ghost",
+                format!("切换计时器穿透 ({})", environment.ghost_shortcut),
+                true,
+                None::<&str>,
+            )?;
             let reset = MenuItem::with_id(app, "reset", "重置右侧组件位置", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出澄镜专注", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &hide, &ghost, &reset, &quit])?;
@@ -1549,7 +1547,7 @@ fn main() {
                         .cloned()
                         .ok_or_else(|| "missing app icon".to_string())?,
                 )
-                .tooltip("澄镜专注 · LuminaDesk")
+                .tooltip(format!("澄镜专注 · {}", environment.product_name))
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
@@ -1639,6 +1637,6 @@ fn main() {
             clear_recovery,
             get_app_info,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running LuminaDesk");
 }

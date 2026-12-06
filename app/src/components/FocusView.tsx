@@ -1,3 +1,4 @@
+import { ghostShortcut, ghostShortcutCode } from "../lib/buildInfo";
 import {
   useCallback,
   useEffect,
@@ -427,7 +428,7 @@ export function FocusView({
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (!syncedMode && event.altKey && event.shiftKey && event.code === "KeyG") {
+      if (!syncedMode && event.altKey && event.shiftKey && event.code === ghostShortcutCode) {
         event.preventDefault();
         toggleGhost();
       }
@@ -606,7 +607,7 @@ export function FocusView({
           >
             <Icon name="eye" size={14} />
             {ghost ? "穿透中" : "鼠标穿透"}
-            <kbd>Alt+Shift+G</kbd>
+            <kbd>{ghostShortcut}</kbd>
           </button>
           <button
             type="button"
@@ -638,7 +639,7 @@ export function FocusView({
               {scene.name} · 本地记录中
             </span>
             <span>
-              {ghost ? "穿透中 · Alt+Shift+G 关闭" : paused ? "已暂停" : "拖动可贴边"}
+              {ghost ? `穿透中 · ${ghostShortcut} 关闭` : paused ? "已暂停" : "拖动可贴边"}
             </span>
           </div>
         <div
