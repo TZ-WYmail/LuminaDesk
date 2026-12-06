@@ -1,0 +1,10 @@
+[Desktop Entry]
+Categories=Office;
+Comment=Desktop focus companion with local input telemetry
+Exec=luminadesk
+Icon=luminadesk
+Name=澄镜专注
+GenericName=专注记录与复盘
+Terminal=false
+Type=Application
+StartupWMClass=luminadesk

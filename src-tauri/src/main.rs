@@ -1,0 +1,1644 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod store;
+mod telemetry;
+mod wallpaper;
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow,
+};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use telemetry::{Snapshot, Summary, Telemetry};
+use wallpaper::AdaptiveTheme;
+
+const TIMER_LOGICAL_WIDTH: f64 = 420.0;
+const TIMER_LOGICAL_HEIGHT: f64 = 200.0;
+const TIMER_EXPANDED_LOGICAL_HEIGHT: f64 = 272.0;
+const WIDGET_LOGICAL_WIDTH: f64 = 420.0;
+const WIDGET_LOGICAL_HEIGHT: f64 = 500.0;
+const RIGHT_MARGIN_LOGICAL: f64 = 20.0;
+const TOP_MARGIN_LOGICAL: f64 = 20.0;
+const WIDGET_GAP_LOGICAL: f64 = 12.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionMode {
+    Idle,
+    Focusing,
+    Resting,
+}
+
+impl SessionMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            SessionMode::Idle => "idle",
+            SessionMode::Focusing => "focusing",
+            SessionMode::Resting => "resting",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FocusConfigPayload {
+    duration_min: u64,
+    break_min: u64,
+    scene: String,
+    count_up: bool,
+}
+
+impl Default for FocusConfigPayload {
+    fn default() -> Self {
+        Self {
+            duration_min: 25,
+            break_min: 5,
+            scene: "writing".into(),
+            count_up: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionMeta {
+    scene: String,
+    planned_sec: u64,
+    timelapse: bool,
+    posture: bool,
+}
+
+impl Default for SessionMeta {
+    fn default() -> Self {
+        Self {
+            scene: "writing".into(),
+            planned_sec: 1500,
+            timelapse: false,
+            posture: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FinishedSessionPayload {
+    session: store::Session,
+    elapsed_sec: u64,
+    planned_sec: u64,
+    scene: String,
+    net_input: u64,
+    delete_rate: f64,
+    kpm: u64,
+    cpm: u64,
+    curve: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopState {
+    mode: String,
+    paused: bool,
+    scene: String,
+    duration_min: u64,
+    break_min: u64,
+    count_up: bool,
+    planned_sec: u64,
+    elapsed_sec: u64,
+    rest_total_sec: u64,
+    rest_elapsed_sec: u64,
+    kpm: u64,
+    cpm: u64,
+    key_count: u64,
+    typing_keys: u64,
+    delete_count: u64,
+    click_count: u64,
+    wheel_count: u64,
+    net_input: u64,
+    delete_rate: f64,
+    curve: Vec<f64>,
+    drift_alert: bool,
+    ghost: bool,
+    latest_finished: Option<FinishedSessionPayload>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartResult {
+    ok: bool,
+    snapshot: Snapshot,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppInfo {
+    mode: String,
+    version: String,
+    platform: String,
+}
+
+#[derive(Clone)]
+struct DragState {
+    label: String,
+    start_x: f64,
+    start_y: f64,
+    window_x: i32,
+    window_y: i32,
+    scale: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct WindowPos {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct MainBounds {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct DesktopLayout {
+    main: Option<MainBounds>,
+    timer: Option<WindowPos>,
+    widget: Option<WindowPos>,
+}
+
+struct SessionRuntime {
+    mode: SessionMode,
+    config: FocusConfigPayload,
+    rest_started: Option<Instant>,
+    rest_total_sec: u64,
+    rest_paused: bool,
+    rest_paused_at: Option<Instant>,
+    rest_paused_total: Duration,
+    drift_alert: bool,
+    drift_snoozed_until: Option<u64>,
+    ghost: bool,
+    timer_expanded: bool,
+    applied_timer_expanded: bool,
+    latest_finished: Option<FinishedSessionPayload>,
+}
+
+impl Default for SessionRuntime {
+    fn default() -> Self {
+        Self {
+            mode: SessionMode::Idle,
+            config: FocusConfigPayload::default(),
+            rest_started: None,
+            rest_total_sec: 300,
+            rest_paused: false,
+            rest_paused_at: None,
+            rest_paused_total: Duration::ZERO,
+            drift_alert: false,
+            drift_snoozed_until: None,
+            ghost: false,
+            timer_expanded: false,
+            applied_timer_expanded: false,
+            latest_finished: None,
+        }
+    }
+}
+
+impl SessionRuntime {
+    fn rest_elapsed_sec(&self) -> u64 {
+        let Some(start) = self.rest_started else {
+            return 0;
+        };
+        let end = self.rest_paused_at.unwrap_or_else(Instant::now);
+        end.saturating_duration_since(start)
+            .saturating_sub(self.rest_paused_total)
+            .as_secs()
+    }
+}
+
+struct AppState {
+    telemetry: Mutex<Telemetry>,
+    runtime: Mutex<SessionRuntime>,
+    adaptive_theme: Mutex<AdaptiveTheme>,
+    store: Mutex<Option<Connection>>,
+    layout: Mutex<DesktopLayout>,
+    drag: Mutex<Option<DragState>>,
+    last_state_save: Mutex<Option<Instant>>,
+    hook_started: AtomicBool,
+    exiting: AtomicBool,
+    data_dir: PathBuf,
+}
+
+fn lumina_data_dir() -> PathBuf {
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(config).join("LuminaDesk");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".config").join("LuminaDesk");
+    }
+    PathBuf::from("LuminaDesk")
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn layout_path(data_dir: &PathBuf) -> PathBuf {
+    data_dir.join("desktop-layout-v2.json")
+}
+
+fn config_path(data_dir: &PathBuf) -> PathBuf {
+    data_dir.join("focus-config.json")
+}
+
+fn recovery_path(data_dir: &PathBuf) -> PathBuf {
+    data_dir.join("session-recovery.json")
+}
+
+fn load_layout(data_dir: &PathBuf) -> DesktopLayout {
+    fs::read_to_string(layout_path(data_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str::<DesktopLayout>(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_layout_file(state: &AppState) {
+    let layout = state.layout.lock().unwrap().clone();
+    if let Ok(payload) = serde_json::to_string(&layout) {
+        let _ = fs::write(layout_path(&state.data_dir), payload);
+    }
+}
+
+fn load_config(data_dir: &PathBuf) -> FocusConfigPayload {
+    fs::read_to_string(config_path(data_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str::<FocusConfigPayload>(&text).ok())
+        .map(sanitize_config)
+        .unwrap_or_default()
+}
+
+fn save_config_file(data_dir: &PathBuf, config: &FocusConfigPayload) {
+    if let Ok(payload) = serde_json::to_string(config) {
+        let _ = fs::write(config_path(data_dir), payload);
+    }
+}
+
+fn sanitize_config(mut config: FocusConfigPayload) -> FocusConfigPayload {
+    config.duration_min = config.duration_min.clamp(1, 180);
+    config.break_min = config.break_min.clamp(1, 45);
+    if !matches!(config.scene.as_str(), "writing" | "reading" | "paper") {
+        config.scene = "writing".into();
+    }
+    config
+}
+
+fn record_window_layout(app: &tauri::AppHandle, state: &AppState, label: &str, force: bool) {
+    if !force {
+        let mut last = state.last_state_save.lock().unwrap();
+        if let Some(at) = *last {
+            if at.elapsed() < Duration::from_millis(300) {
+                return;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+    let Some(window) = app.get_webview_window(label) else {
+        return;
+    };
+    if !window.is_visible().unwrap_or(false) {
+        return;
+    }
+    let Ok(pos) = window.inner_position().or_else(|_| window.outer_position()) else {
+        return;
+    };
+    let Ok(size) = window.inner_size().or_else(|_| window.outer_size()) else {
+        return;
+    };
+    {
+        let mut layout = state.layout.lock().unwrap();
+        match label {
+            "main" => {
+                if size.width >= 600 && size.height >= 420 {
+                    layout.main = Some(MainBounds {
+                        x: pos.x,
+                        y: pos.y,
+                        width: size.width,
+                        height: size.height,
+                        maximized: window.is_maximized().unwrap_or(false),
+                    });
+                }
+            }
+            "timer" => {
+                layout.timer = Some(WindowPos { x: pos.x, y: pos.y });
+            }
+            "widget" => {
+                layout.widget = Some(WindowPos { x: pos.x, y: pos.y });
+            }
+            _ => {}
+        }
+    }
+    save_layout_file(state);
+}
+
+fn save_all_visible_layouts(app: &tauri::AppHandle, state: &AppState) {
+    for label in ["main", "timer", "widget"] {
+        record_window_layout(app, state, label, true);
+    }
+}
+
+fn primary_work_area(app: &tauri::AppHandle) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>, f64)> {
+    let monitor = app
+        .get_webview_window("timer")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .or_else(|| {
+            app.available_monitors()
+                .ok()
+                .and_then(|mut list| list.drain(..).next())
+        })?;
+    let wa = monitor.work_area();
+    Some((wa.position, wa.size, monitor.scale_factor()))
+}
+
+fn clamp_pos_to_work_area(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    wa_pos: PhysicalPosition<i32>,
+    wa_size: PhysicalSize<u32>,
+) -> (i32, i32) {
+    let min_x = wa_pos.x;
+    let min_y = wa_pos.y;
+    let max_x = (wa_pos.x + wa_size.width as i32 - w).max(min_x);
+    let max_y = (wa_pos.y + wa_size.height as i32 - h).max(min_y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+fn pos_fits_work_area(
+    pos: &WindowPos,
+    w: i32,
+    h: i32,
+    wa_pos: PhysicalPosition<i32>,
+    wa_size: PhysicalSize<u32>,
+) -> bool {
+    pos.x >= wa_pos.x - 16
+        && pos.y >= wa_pos.y - 16
+        && pos.x + w <= wa_pos.x + wa_size.width as i32 + 16
+        && pos.y + h <= wa_pos.y + wa_size.height as i32 + 16
+}
+
+fn place_desktop_widgets(app: &tauri::AppHandle, state: &AppState, reset: bool) {
+    let Some((wa_pos, wa_size, scale)) = primary_work_area(app) else {
+        return;
+    };
+    let margin_r = (RIGHT_MARGIN_LOGICAL * scale).round() as i32;
+    let margin_t = (TOP_MARGIN_LOGICAL * scale).round() as i32;
+    let gap = (WIDGET_GAP_LOGICAL * scale).round() as i32;
+
+    let timer_w = (TIMER_LOGICAL_WIDTH * scale).round() as i32;
+    let timer_h = (TIMER_LOGICAL_HEIGHT * scale).round() as i32;
+    let widget_w = (WIDGET_LOGICAL_WIDTH * scale).round() as i32;
+
+    // Fit widget cleanly within smaller screens without overflowing vertically.
+    let available_for_widget = (wa_size.height as i32 - margin_t * 2 - timer_h - gap).max((360.0 * scale) as i32);
+    let widget_h = ((WIDGET_LOGICAL_HEIGHT * scale).round() as i32).min(available_for_widget);
+
+    let default_timer_x = wa_pos.x + wa_size.width as i32 - timer_w - margin_r;
+    let default_timer_y = wa_pos.y + margin_t;
+
+    let saved = if reset {
+        DesktopLayout::default()
+    } else {
+        state.layout.lock().unwrap().clone()
+    };
+
+    let (timer_x, timer_y) = saved
+        .timer
+        .filter(|pos| pos_fits_work_area(pos, timer_w, timer_h, wa_pos, wa_size))
+        .map(|pos| clamp_pos_to_work_area(pos.x, pos.y, timer_w, timer_h, wa_pos, wa_size))
+        .unwrap_or((default_timer_x, default_timer_y));
+
+    let mut actual_timer_h = timer_h;
+    if let Some(timer) = app.get_webview_window("timer") {
+        let _ = timer.set_skip_taskbar(true);
+        let _ = timer.set_min_size(Some(PhysicalSize::new(
+            (320.0 * scale).round() as u32,
+            (120.0 * scale).round() as u32,
+        )));
+        let _ = timer.set_size(PhysicalSize::new(timer_w as u32, timer_h as u32));
+        let _ = timer.set_position(PhysicalPosition::new(timer_x, timer_y));
+        let _ = timer.set_always_on_top(true);
+        let _ = timer.show();
+        let _ = timer.set_always_on_top(true);
+        if let Ok(actual) = timer.outer_size() {
+            if actual.height > 0 {
+                actual_timer_h = (actual.height as i32).max(timer_h);
+            }
+        }
+    }
+
+    let default_widget_x = wa_pos.x + wa_size.width as i32 - widget_w - margin_r;
+    let default_widget_y = timer_y + actual_timer_h + gap;
+
+    let (widget_x, widget_y) = saved
+        .widget
+        .filter(|pos| pos_fits_work_area(pos, widget_w, widget_h, wa_pos, wa_size))
+        .map(|pos| clamp_pos_to_work_area(pos.x, pos.y, widget_w, widget_h, wa_pos, wa_size))
+        .unwrap_or_else(|| {
+            clamp_pos_to_work_area(
+                default_widget_x,
+                default_widget_y,
+                widget_w,
+                widget_h,
+                wa_pos,
+                wa_size,
+            )
+        });
+
+    if let Some(widget) = app.get_webview_window("widget") {
+        let _ = widget.set_skip_taskbar(true);
+        let _ = widget.set_min_size(Some(PhysicalSize::new(
+            (320.0 * scale).round() as u32,
+            (300.0 * scale).round() as u32,
+        )));
+        let _ = widget.set_size(PhysicalSize::new(widget_w as u32, widget_h as u32));
+        let _ = widget.set_position(PhysicalPosition::new(widget_x, widget_y));
+        let _ = widget.set_always_on_bottom(true);
+        let _ = widget.show();
+        let _ = widget.set_always_on_bottom(true);
+    }
+
+    if reset {
+        let mut layout = state.layout.lock().unwrap();
+        layout.timer = Some(WindowPos {
+            x: timer_x,
+            y: timer_y,
+        });
+        layout.widget = Some(WindowPos {
+            x: widget_x,
+            y: widget_y,
+        });
+        drop(layout);
+        save_layout_file(state);
+    }
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        for delay in [120u64, 380] {
+            std::thread::sleep(Duration::from_millis(delay));
+            if let Some(widget) = app_handle.get_webview_window("widget") {
+                let _ = widget.set_skip_taskbar(true);
+                let _ = widget.set_always_on_bottom(true);
+            }
+            if let Some(timer) = app_handle.get_webview_window("timer") {
+                let _ = timer.set_skip_taskbar(true);
+                let _ = timer.set_always_on_top(true);
+            }
+        }
+    });
+}
+
+fn reinforce_widget_z_order(app: &tauri::AppHandle) {
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(70));
+        if let Some(widget) = app_handle.get_webview_window("widget") {
+            let _ = widget.set_always_on_bottom(true);
+        }
+        if let Some(timer) = app_handle.get_webview_window("timer") {
+            let _ = timer.set_always_on_top(true);
+        }
+    });
+}
+
+fn place_main_window_if_needed(app: &tauri::AppHandle, state: &AppState) {
+    let Some(main) = app.get_webview_window("main") else {
+        return;
+    };
+    let Some((wa_pos, wa_size, scale)) = primary_work_area(app) else {
+        return;
+    };
+    let saved = state.layout.lock().unwrap().main.clone();
+    if let Some(bounds) = saved {
+        if bounds.width >= 600
+            && bounds.height >= 420
+            && bounds.width <= wa_size.width + 60
+            && bounds.height <= wa_size.height + 60
+        {
+            let w = bounds.width.min(wa_size.width);
+            let h = bounds.height.min(wa_size.height);
+            let (x, y) = clamp_pos_to_work_area(bounds.x, bounds.y, w as i32, h as i32, wa_pos, wa_size);
+            let _ = main.set_size(PhysicalSize::new(w, h));
+            let _ = main.set_position(PhysicalPosition::new(x, y));
+            if bounds.maximized {
+                let _ = main.maximize();
+            }
+            return;
+        }
+    }
+
+    let default_w = ((1240.0 * scale).round() as u32).min(wa_size.width.saturating_sub((64.0 * scale) as u32));
+    let default_h = ((800.0 * scale).round() as u32).min(wa_size.height.saturating_sub((48.0 * scale) as u32));
+    let x = wa_pos.x + ((wa_size.width as i32 - default_w as i32) / 2).max(0);
+    let y = wa_pos.y + ((wa_size.height as i32 - default_h as i32) / 2).max(0);
+    let _ = main.set_size(PhysicalSize::new(default_w, default_h));
+    let _ = main.set_position(PhysicalPosition::new(x, y));
+}
+
+fn compute_session_tag(minutes: u64, delete_rate: f64, curve: &[f64]) -> String {
+    if minutes < 10 {
+        return "样本不足".into();
+    }
+    if delete_rate > 0.16 {
+        return "高频改稿攻坚型".into();
+    }
+    let len = curve.len().max(1);
+    let avg = curve.iter().sum::<f64>() / len as f64;
+    let variance = curve.iter().map(|v| (v - avg).powi(2)).sum::<f64>() / len as f64;
+    let third = (len / 3).max(1);
+    let first_third = curve.iter().take(third).sum::<f64>() / third as f64;
+    let last_third = curve.iter().rev().take(third).sum::<f64>() / third as f64;
+    if last_third > first_third * 1.16 {
+        "渐入佳境型".into()
+    } else if variance > 0.035 {
+        "轻度分心波动型".into()
+    } else {
+        "稳定输出型".into()
+    }
+}
+
+fn build_desktop_state(state: &AppState) -> DesktopState {
+    let runtime = state.runtime.lock().unwrap();
+    let telemetry = state.telemetry.lock().unwrap();
+    let snapshot = telemetry.snapshot();
+    let char_estimate = (snapshot.typing_keys as f64 / 2.5).round() as u64;
+    let net_input = char_estimate.saturating_sub(snapshot.delete_count);
+    let delete_rate =
+        snapshot.delete_count as f64 / (char_estimate + snapshot.delete_count).max(1) as f64;
+    let planned_sec = if runtime.config.count_up {
+        0
+    } else {
+        runtime.config.duration_min * 60
+    };
+    let paused = match runtime.mode {
+        SessionMode::Focusing => snapshot.paused,
+        SessionMode::Resting => runtime.rest_paused,
+        SessionMode::Idle => false,
+    };
+
+    DesktopState {
+        mode: runtime.mode.as_str().to_string(),
+        paused,
+        scene: runtime.config.scene.clone(),
+        duration_min: runtime.config.duration_min,
+        break_min: runtime.config.break_min,
+        count_up: runtime.config.count_up,
+        planned_sec,
+        elapsed_sec: snapshot.elapsed_sec,
+        rest_total_sec: runtime.rest_total_sec,
+        rest_elapsed_sec: runtime.rest_elapsed_sec(),
+        kpm: snapshot.kpm,
+        cpm: snapshot.cpm,
+        key_count: snapshot.key_count,
+        typing_keys: snapshot.typing_keys,
+        delete_count: snapshot.delete_count,
+        click_count: snapshot.click_count,
+        wheel_count: snapshot.wheel_count,
+        net_input,
+        delete_rate: (delete_rate * 1000.0).round() / 1000.0,
+        curve: if telemetry.active() {
+            telemetry.curve()
+        } else {
+            Vec::new()
+        },
+        drift_alert: runtime.drift_alert,
+        ghost: runtime.ghost,
+        latest_finished: runtime.latest_finished.clone(),
+    }
+}
+
+fn emit_desktop_state(app: &tauri::AppHandle, state: &AppState) {
+    let desktop_state = build_desktop_state(state);
+    let _ = app.emit("focus:state", &desktop_state);
+}
+
+fn write_recovery(state: &AppState) {
+    let (active, summary, started_at) = {
+        let telemetry = state.telemetry.lock().unwrap();
+        (
+            telemetry.active(),
+            telemetry.build_summary(),
+            telemetry.started_ms().unwrap_or_else(now_ms),
+        )
+    };
+    if !active {
+        return;
+    }
+    let config = state.runtime.lock().unwrap().config.clone();
+    let meta = SessionMeta {
+        scene: config.scene,
+        planned_sec: if config.count_up { 0 } else { config.duration_min * 60 },
+        timelapse: false,
+        posture: false,
+    };
+    let payload = serde_json::json!({
+        "version": 1,
+        "startedAt": started_at,
+        "updatedAt": now_ms(),
+        "meta": meta,
+        "summary": summary,
+    });
+    let _ = fs::write(recovery_path(&state.data_dir), payload.to_string());
+}
+
+fn clear_recovery_file(state: &AppState) {
+    let _ = fs::remove_file(recovery_path(&state.data_dir));
+}
+
+fn read_recovery(state: &AppState) -> Option<serde_json::Value> {
+    let text = fs::read_to_string(recovery_path(&state.data_dir)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let updated = value.get("updatedAt")?.as_u64()? as u128;
+    if now_ms().saturating_sub(updated) > 12 * 60 * 60 * 1000 {
+        clear_recovery_file(state);
+        return None;
+    }
+    let elapsed = value
+        .get("summary")
+        .and_then(|summary| summary.get("elapsedSec"))
+        .and_then(|elapsed| elapsed.as_u64())
+        .unwrap_or(0);
+    if elapsed < 60 {
+        clear_recovery_file(state);
+        return None;
+    }
+    Some(value)
+}
+
+fn ensure_hook(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if state.hook_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let result = rdev::listen(move |event| {
+            if let Some(state) = handle.try_state::<AppState>() {
+                if let Ok(mut telemetry) = state.telemetry.lock() {
+                    telemetry.handle(event);
+                }
+            }
+        });
+        if let Err(error) = result {
+            eprintln!("global input hook failed: {error:?}");
+        }
+    });
+}
+
+fn apply_timer_ghost(app: &tauri::AppHandle, state: &AppState, active: bool) {
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.ghost = active;
+    }
+    if let Some(timer) = app.get_webview_window("timer") {
+        let _ = timer.set_ignore_cursor_events(active);
+    }
+}
+
+fn apply_timer_height(app: &tauri::AppHandle, expanded: bool) {
+    let Some(timer) = app.get_webview_window("timer") else {
+        return;
+    };
+    let Ok(scale) = timer.scale_factor() else {
+        return;
+    };
+    let Ok(pos) = timer.inner_position().or_else(|_| timer.outer_position()) else {
+        return;
+    };
+    let Ok(size) = timer.inner_size().or_else(|_| timer.outer_size()) else {
+        return;
+    };
+    let target_h = if expanded {
+        (TIMER_EXPANDED_LOGICAL_HEIGHT * scale).round() as i32
+    } else {
+        (TIMER_LOGICAL_HEIGHT * scale).round() as i32
+    };
+    let target_w = (TIMER_LOGICAL_WIDTH * scale).round() as u32;
+    let _ = timer.set_size(PhysicalSize::new(target_w, target_h as u32));
+
+    if let Some((wa_pos, wa_size, _)) = primary_work_area(app) {
+        let max_bottom = wa_pos.y + wa_size.height as i32;
+        if pos.y + target_h > max_bottom {
+            let shifted_y = (pos.y + size.height as i32 - target_h).max(wa_pos.y);
+            let _ = timer.set_position(PhysicalPosition::new(pos.x, shifted_y));
+        }
+    }
+}
+
+fn sync_timer_height(app: &tauri::AppHandle, state: &AppState) {
+    let should_expand = {
+        let mut runtime = state.runtime.lock().unwrap();
+        let next = runtime.timer_expanded
+            || (runtime.mode == SessionMode::Focusing && runtime.drift_alert && !runtime.ghost);
+        if next == runtime.applied_timer_expanded {
+            return;
+        }
+        runtime.applied_timer_expanded = next;
+        next
+    };
+    apply_timer_height(app, should_expand);
+}
+
+fn complete_focus_internal(app: &tauri::AppHandle, state: &AppState) -> Option<FinishedSessionPayload> {
+    let (summary, started_ms) = {
+        let mut telemetry = state.telemetry.lock().unwrap();
+        if !telemetry.active() {
+            return None;
+        }
+        let started = telemetry.started_ms().unwrap_or_else(now_ms);
+        (telemetry.stop(), started)
+    };
+
+    clear_recovery_file(state);
+    apply_timer_ghost(app, state, false);
+
+    let config = {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.mode = SessionMode::Idle;
+        runtime.drift_alert = false;
+        runtime.drift_snoozed_until = None;
+        runtime.timer_expanded = false;
+        runtime.config.clone()
+    };
+    sync_timer_height(app, state);
+
+    let planned_sec = if config.count_up {
+        summary.snapshot.elapsed_sec.max(60)
+    } else {
+        config.duration_min * 60
+    };
+    let planned_min = ((planned_sec as f64 / 60.0).round() as i64).max(1);
+    let minutes = summary.minutes.max(1);
+    let tag = compute_session_tag(minutes, summary.delete_rate, &summary.curve);
+
+    let started_ms_i64 = started_ms as i64;
+    let (date_key, start_clock) = {
+        let conn = state.store.lock().unwrap();
+        conn.as_ref()
+            .and_then(|c| store::local_date_and_clock(c, started_ms_i64).ok())
+            .unwrap_or_else(|| ("1970-01-01".into(), "00:00".into()))
+    };
+
+    let session = store::Session {
+        id: format!("live-{}", store::now_millis()),
+        date_key,
+        start: start_clock,
+        started_at: Some(started_ms_i64),
+        minutes: minutes as i64,
+        planned: planned_min,
+        scene: config.scene.clone(),
+        net_input: summary.net_input as i64,
+        delete_rate: summary.delete_rate,
+        kpm: summary.snapshot.kpm as i64,
+        cpm: summary.snapshot.cpm as i64,
+        posture: 0,
+        tag,
+    };
+
+    {
+        let conn = state.store.lock().unwrap();
+        if let Some(c) = conn.as_ref() {
+            let _ = store::save_session(c, &session);
+        }
+    }
+
+    let payload = FinishedSessionPayload {
+        session,
+        elapsed_sec: summary.snapshot.elapsed_sec,
+        planned_sec,
+        scene: config.scene,
+        net_input: summary.net_input,
+        delete_rate: summary.delete_rate,
+        kpm: summary.snapshot.kpm,
+        cpm: summary.snapshot.cpm,
+        curve: summary.curve,
+    };
+
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.latest_finished = Some(payload.clone());
+    }
+
+    let _ = app.emit("focus:finished", &payload);
+    let _ = app.emit("sessions:updated", ());
+    emit_desktop_state(app, state);
+    Some(payload)
+}
+
+fn start_ticker(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut ticks = 0u64;
+        let mut wallpaper_ticks = 0u64;
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let Some(state) = app.try_state::<AppState>() else {
+                continue;
+            };
+            if state.exiting.load(Ordering::SeqCst) {
+                break;
+            }
+            wallpaper_ticks += 1;
+            if wallpaper_ticks % 16 == 0 {
+                let fp = wallpaper::wallpaper_fingerprint();
+                let changed = {
+                    let current = state.adaptive_theme.lock().unwrap();
+                    !fp.is_empty() && fp != current.fingerprint
+                };
+                if changed {
+                    let mut next = wallpaper::sample_desktop_theme();
+                    next.fingerprint = fp;
+                    *state.adaptive_theme.lock().unwrap() = next.clone();
+                    let _ = app.emit("theme:adaptive", &next);
+                }
+            }
+            let mode = state.runtime.lock().unwrap().mode;
+            match mode {
+                SessionMode::Idle => {
+                    ticks = 0;
+                }
+                SessionMode::Focusing => {
+                    let (snapshot, drift_now) = {
+                        let mut telemetry = state.telemetry.lock().unwrap();
+                        telemetry.record_sample();
+                        (telemetry.snapshot(), telemetry.check_drift())
+                    };
+                    let _ = app.emit("telemetry:tick", &snapshot);
+
+                    let should_finish = {
+                        let mut runtime = state.runtime.lock().unwrap();
+                        if runtime.config.scene == "writing" && !snapshot.paused {
+                            let snoozed = runtime
+                                .drift_snoozed_until
+                                .map(|until| snapshot.elapsed_sec < until)
+                                .unwrap_or(false);
+                            if !snoozed && drift_now && !runtime.drift_alert {
+                                runtime.drift_alert = true;
+                            }
+                        }
+                        !runtime.config.count_up
+                            && snapshot.elapsed_sec >= runtime.config.duration_min * 60
+                    };
+
+                    if should_finish {
+                        let _ = complete_focus_internal(&app, &state);
+                        continue;
+                    }
+
+                    sync_timer_height(&app, &state);
+                    emit_desktop_state(&app, &state);
+
+                    ticks += 1;
+                    if ticks % 60 == 0 {
+                        write_recovery(&state);
+                    }
+                }
+                SessionMode::Resting => {
+                    let rest_done = {
+                        let runtime = state.runtime.lock().unwrap();
+                        runtime.rest_elapsed_sec() >= runtime.rest_total_sec
+                    };
+                    if rest_done {
+                        {
+                            let mut runtime = state.runtime.lock().unwrap();
+                            runtime.mode = SessionMode::Idle;
+                            runtime.rest_started = None;
+                            runtime.rest_paused = false;
+                            runtime.rest_paused_at = None;
+                            runtime.rest_paused_total = Duration::ZERO;
+                        }
+                        let _ = app.emit("rest:finished", ());
+                    }
+                    emit_desktop_state(&app, &state);
+                }
+            }
+        }
+    });
+}
+
+fn quit_application(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if state.exiting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        save_all_visible_layouts(app, &state);
+        if state.telemetry.lock().unwrap().active() {
+            write_recovery(&state);
+        }
+    }
+    for label in ["main", "timer", "widget"] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.hide();
+        }
+    }
+    app.exit(0);
+}
+
+#[tauri::command]
+fn window_minimize(app: tauri::AppHandle, state: State<AppState>) -> Result<(), String> {
+    // Minimizing the popup main window collapses it cleanly back to the desktop widgets.
+    hide_main(app, state)
+}
+
+#[tauri::command]
+fn window_close(app: tauri::AppHandle) -> Result<(), String> {
+    quit_application(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    quit_application(&app);
+}
+
+#[tauri::command]
+fn window_toggle_pin(app: tauri::AppHandle) -> Result<bool, String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    let next = !window.is_always_on_top().map_err(|error| error.to_string())?;
+    window
+        .set_always_on_top(next)
+        .map_err(|error| error.to_string())?;
+    Ok(next)
+}
+
+#[tauri::command]
+fn window_toggle_maximize(app: tauri::AppHandle) -> Result<bool, String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    let maximized = window.is_maximized().map_err(|error| error.to_string())?;
+    if maximized {
+        window.unmaximize().map_err(|error| error.to_string())?;
+    } else {
+        window.maximize().map_err(|error| error.to_string())?;
+    }
+    Ok(!maximized)
+}
+
+#[tauri::command]
+fn window_drag_start(
+    window: WebviewWindow,
+    state: State<AppState>,
+    x: f64,
+    y: f64,
+) -> Result<(), String> {
+    if window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+    }
+    let position = window
+        .inner_position()
+        .or_else(|_| window.outer_position())
+        .map_err(|error| error.to_string())?;
+    let scale = window.scale_factor().map_err(|error| error.to_string())?;
+    *state.drag.lock().unwrap() = Some(DragState {
+        label: window.label().to_string(),
+        start_x: x,
+        start_y: y,
+        window_x: position.x,
+        window_y: position.y,
+        scale,
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn window_drag_move(
+    app: tauri::AppHandle,
+    window: WebviewWindow,
+    state: State<AppState>,
+    x: f64,
+    y: f64,
+) -> Result<(), String> {
+    let Some(drag) = state.drag.lock().unwrap().clone() else {
+        return Ok(());
+    };
+    if drag.label != window.label() {
+        return Ok(());
+    }
+    let mut next_x = drag.window_x + ((x - drag.start_x) * drag.scale).round() as i32;
+    let mut next_y = drag.window_y + ((y - drag.start_y) * drag.scale).round() as i32;
+
+    if drag.label == "timer" || drag.label == "widget" {
+        if let Some((wa_pos, wa_size, _)) = primary_work_area(&app) {
+            if let Ok(size) = window.inner_size().or_else(|_| window.outer_size()) {
+                (next_x, next_y) = clamp_pos_to_work_area(
+                    next_x,
+                    next_y,
+                    size.width as i32,
+                    size.height as i32,
+                    wa_pos,
+                    wa_size,
+                );
+            }
+        }
+    }
+
+    window
+        .set_position(PhysicalPosition::new(next_x, next_y))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn window_drag_end(
+    app: tauri::AppHandle,
+    window: WebviewWindow,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let drag = state.drag.lock().unwrap().take();
+    let Some(drag) = drag else {
+        return Ok(());
+    };
+    if drag.label != window.label() {
+        return Ok(());
+    }
+    if let Some((wa_pos, wa_size, scale)) = primary_work_area(&app) {
+        if let Ok(pos) = window.inner_position().or_else(|_| window.outer_position()) {
+            if let Ok(size) = window.inner_size().or_else(|_| window.outer_size()) {
+                let margin = (20.0 * scale).round() as i32;
+                let left = wa_pos.x;
+                let top = wa_pos.y;
+                let right = left + wa_size.width as i32;
+                let bottom = top + wa_size.height as i32;
+                let mut x = pos.x;
+                let mut y = pos.y;
+                if x <= left + margin {
+                    x = left + (8.0 * scale) as i32;
+                } else if x + size.width as i32 >= right - margin {
+                    x = right - size.width as i32 - margin;
+                }
+                if y <= top + margin {
+                    y = top + (8.0 * scale) as i32;
+                } else if y + size.height as i32 >= bottom - margin {
+                    y = bottom - size.height as i32 - margin;
+                }
+                let _ = window.set_position(PhysicalPosition::new(x, y));
+            }
+        }
+    }
+    if window.label() == "widget" {
+        let _ = window.set_always_on_bottom(true);
+    } else if window.label() == "timer" {
+        let _ = window.set_always_on_top(true);
+    }
+    record_window_layout(&app, &state, window.label(), true);
+    Ok(())
+}
+
+#[tauri::command]
+fn open_main(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    view: Option<String>,
+) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    if !window.is_visible().unwrap_or(false) {
+        place_main_window_if_needed(&app, &state);
+    }
+    window.show().map_err(|error| error.to_string())?;
+    let _ = window.unminimize();
+    window.set_focus().map_err(|error| error.to_string())?;
+    if let Some(target_view) = view {
+        let _ = app.emit_to("main", "main:navigate", target_view);
+    }
+    reinforce_widget_z_order(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_main(app: tauri::AppHandle, state: State<AppState>) -> Result<(), String> {
+    record_window_layout(&app, &state, "main", true);
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    window.hide().map_err(|error| error.to_string())?;
+    reinforce_widget_z_order(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn reset_widget_layout(app: tauri::AppHandle, state: State<AppState>) {
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.timer_expanded = false;
+        runtime.applied_timer_expanded = false;
+    }
+    place_desktop_widgets(&app, &state, true);
+}
+
+#[tauri::command]
+fn get_desktop_state(state: State<AppState>) -> DesktopState {
+    build_desktop_state(&state)
+}
+
+#[tauri::command]
+fn set_focus_config(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    config: FocusConfigPayload,
+) -> DesktopState {
+    let clean = sanitize_config(config);
+    save_config_file(&state.data_dir, &clean);
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.config = clean;
+    }
+    emit_desktop_state(&app, &state);
+    build_desktop_state(&state)
+}
+
+#[tauri::command]
+fn start_focus(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    config: Option<FocusConfigPayload>,
+    hide_main_window: Option<bool>,
+) -> DesktopState {
+    let resolved_config = {
+        let mut runtime = state.runtime.lock().unwrap();
+        if let Some(next) = config {
+            runtime.config = sanitize_config(next);
+            save_config_file(&state.data_dir, &runtime.config);
+        }
+        runtime.mode = SessionMode::Focusing;
+        runtime.rest_started = None;
+        runtime.rest_paused = false;
+        runtime.rest_paused_at = None;
+        runtime.rest_paused_total = Duration::ZERO;
+        runtime.drift_alert = false;
+        runtime.drift_snoozed_until = None;
+        runtime.latest_finished = None;
+        runtime.timer_expanded = false;
+        runtime.config.clone()
+    };
+    let _ = resolved_config;
+    clear_recovery_file(&state);
+    ensure_hook(&app);
+    state.telemetry.lock().unwrap().start();
+    sync_timer_height(&app, &state);
+    if hide_main_window.unwrap_or(false) {
+        let _ = hide_main(app.clone(), state.clone());
+    }
+    emit_desktop_state(&app, &state);
+    build_desktop_state(&state)
+}
+
+#[tauri::command]
+fn toggle_pause(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
+    let mode = state.runtime.lock().unwrap().mode;
+    match mode {
+        SessionMode::Focusing => {
+            let mut telemetry = state.telemetry.lock().unwrap();
+            if telemetry.paused() {
+                telemetry.resume();
+            } else {
+                telemetry.pause();
+            }
+        }
+        SessionMode::Resting => {
+            let mut runtime = state.runtime.lock().unwrap();
+            if runtime.rest_paused {
+                if let Some(at) = runtime.rest_paused_at.take() {
+                    runtime.rest_paused_total += at.elapsed();
+                }
+                runtime.rest_paused = false;
+            } else {
+                runtime.rest_paused = true;
+                runtime.rest_paused_at = Some(Instant::now());
+            }
+        }
+        SessionMode::Idle => {}
+    }
+    emit_desktop_state(&app, &state);
+    build_desktop_state(&state)
+}
+
+#[tauri::command]
+fn finish_focus(app: tauri::AppHandle, state: State<AppState>) -> Option<FinishedSessionPayload> {
+    complete_focus_internal(&app, &state)
+}
+
+#[tauri::command]
+fn cancel_focus(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
+    {
+        let mut telemetry = state.telemetry.lock().unwrap();
+        if telemetry.active() {
+            telemetry.stop();
+        }
+    }
+    clear_recovery_file(&state);
+    apply_timer_ghost(&app, &state, false);
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.mode = SessionMode::Idle;
+        runtime.drift_alert = false;
+        runtime.drift_snoozed_until = None;
+        runtime.timer_expanded = false;
+    }
+    sync_timer_height(&app, &state);
+    emit_desktop_state(&app, &state);
+    build_desktop_state(&state)
+}
+
+#[tauri::command]
+fn start_rest(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    minutes: Option<u64>,
+) -> DesktopState {
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        let mins = minutes.unwrap_or(runtime.config.break_min).clamp(1, 45);
+        runtime.mode = SessionMode::Resting;
+        runtime.rest_total_sec = mins * 60;
+        runtime.rest_started = Some(Instant::now());
+        runtime.rest_paused = false;
+        runtime.rest_paused_at = None;
+        runtime.rest_paused_total = Duration::ZERO;
+        runtime.latest_finished = None;
+        runtime.timer_expanded = false;
+    }
+    sync_timer_height(&app, &state);
+    emit_desktop_state(&app, &state);
+    build_desktop_state(&state)
+}
+
+#[tauri::command]
+fn finish_rest(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        if runtime.mode == SessionMode::Resting {
+            runtime.mode = SessionMode::Idle;
+            runtime.rest_started = None;
+            runtime.rest_paused = false;
+            runtime.rest_paused_at = None;
+            runtime.rest_paused_total = Duration::ZERO;
+        }
+    }
+    emit_desktop_state(&app, &state);
+    build_desktop_state(&state)
+}
+
+#[tauri::command]
+fn snooze_drift(app: tauri::AppHandle, state: State<AppState>, minutes: u64) -> DesktopState {
+    let elapsed = state.telemetry.lock().unwrap().elapsed_sec();
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.drift_alert = false;
+        runtime.drift_snoozed_until = if minutes == 0 {
+            Some(u64::MAX)
+        } else {
+            Some(elapsed.saturating_add(minutes * 60))
+        };
+    }
+    sync_timer_height(&app, &state);
+    emit_desktop_state(&app, &state);
+    build_desktop_state(&state)
+}
+
+#[tauri::command]
+fn set_timer_expanded(app: tauri::AppHandle, state: State<AppState>, expanded: bool) {
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.timer_expanded = expanded;
+    }
+    sync_timer_height(&app, &state);
+}
+
+#[tauri::command]
+fn set_ghost(app: tauri::AppHandle, state: State<AppState>, active: Option<bool>) -> bool {
+    let next = {
+        let runtime = state.runtime.lock().unwrap();
+        active.unwrap_or(!runtime.ghost)
+    };
+    apply_timer_ghost(&app, &state, next);
+    emit_desktop_state(&app, &state);
+    next
+}
+
+#[tauri::command]
+fn clear_latest_finished(app: tauri::AppHandle, state: State<AppState>) {
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.latest_finished = None;
+    }
+    emit_desktop_state(&app, &state);
+}
+
+#[tauri::command]
+fn notify_settings_changed(app: tauri::AppHandle, settings: serde_json::Value) {
+    let _ = app.emit("settings:updated", settings);
+}
+
+#[tauri::command]
+fn get_desktop_theme(state: State<AppState>) -> AdaptiveTheme {
+    state.adaptive_theme.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn refresh_desktop_theme(app: tauri::AppHandle, state: State<AppState>) -> AdaptiveTheme {
+    let mut next = wallpaper::sample_desktop_theme();
+    next.fingerprint = wallpaper::wallpaper_fingerprint();
+    *state.adaptive_theme.lock().unwrap() = next.clone();
+    let _ = app.emit("theme:adaptive", &next);
+    next
+}
+
+#[tauri::command]
+fn set_click_through(app: tauri::AppHandle, state: State<AppState>, active: bool) -> Result<(), String> {
+    apply_timer_ghost(&app, &state, active);
+    emit_desktop_state(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+fn start_telemetry(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    meta: SessionMeta,
+) -> StartResult {
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.config.scene = meta.scene;
+        if meta.planned_sec > 0 {
+            runtime.config.duration_min = (meta.planned_sec / 60).max(1);
+            runtime.config.count_up = false;
+        } else {
+            runtime.config.count_up = true;
+        }
+        runtime.mode = SessionMode::Focusing;
+        runtime.drift_alert = false;
+        runtime.drift_snoozed_until = None;
+    }
+    clear_recovery_file(&state);
+    ensure_hook(&app);
+    let snapshot = state.telemetry.lock().unwrap().start();
+    emit_desktop_state(&app, &state);
+    StartResult { ok: true, snapshot }
+}
+
+#[tauri::command]
+fn pause_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Snapshot {
+    let snapshot = state.telemetry.lock().unwrap().pause();
+    emit_desktop_state(&app, &state);
+    snapshot
+}
+
+#[tauri::command]
+fn resume_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Snapshot {
+    let snapshot = state.telemetry.lock().unwrap().resume();
+    emit_desktop_state(&app, &state);
+    snapshot
+}
+
+#[tauri::command]
+fn snapshot_telemetry(state: State<AppState>) -> Snapshot {
+    state.telemetry.lock().unwrap().snapshot()
+}
+
+#[tauri::command]
+fn stop_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Summary {
+    let summary = state.telemetry.lock().unwrap().stop();
+    clear_recovery_file(&state);
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.mode = SessionMode::Idle;
+        runtime.drift_alert = false;
+        runtime.drift_snoozed_until = None;
+    }
+    emit_desktop_state(&app, &state);
+    summary
+}
+
+#[tauri::command]
+fn list_sessions(state: State<AppState>) -> Result<Vec<store::Session>, String> {
+    let connection = state.store.lock().unwrap();
+    match connection.as_ref() {
+        Some(connection) => store::list_sessions(connection),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+fn save_session(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    session: store::Session,
+) -> Result<bool, String> {
+    let connection = state.store.lock().unwrap();
+    if let Some(connection) = connection.as_ref() {
+        store::save_session(connection, &session)?;
+    }
+    drop(connection);
+    let _ = app.emit("sessions:updated", ());
+    Ok(true)
+}
+
+#[tauri::command]
+fn get_recovery(state: State<AppState>) -> Option<serde_json::Value> {
+    read_recovery(&state)
+}
+
+#[tauri::command]
+fn clear_recovery(app: tauri::AppHandle, state: State<AppState>) -> bool {
+    clear_recovery_file(&state);
+    let _ = app.emit("recovery:updated", ());
+    true
+}
+
+#[tauri::command]
+fn get_app_info() -> AppInfo {
+    AppInfo {
+        mode: "production".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        platform: std::env::consts::OS.into(),
+    }
+}
+
+fn main() {
+    if std::env::var_os("GDK_BACKEND").is_none() {
+        std::env::set_var("GDK_BACKEND", "x11");
+    }
+    let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
+        .with_handler(|app, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                if let Some(state) = app.try_state::<AppState>() {
+                    let next = { !state.runtime.lock().unwrap().ghost };
+                    apply_timer_ghost(app, &state, next);
+                    emit_desktop_state(app, &state);
+                }
+                let _ = app.emit("ghost:toggle", ());
+            }
+        })
+        .build();
+
+    tauri::Builder::default()
+        .plugin(shortcut_plugin)
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(state) = app.try_state::<AppState>() {
+                place_desktop_widgets(app, &state, false);
+            }
+        }))
+        .setup(|app| {
+            let data_dir = lumina_data_dir();
+            fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
+            let connection = store::open_store(&data_dir.join("luminadesk.sqlite"))
+                .map_err(|error| error.to_string())?;
+            let layout = load_layout(&data_dir);
+            let config = load_config(&data_dir);
+            let mut initial_theme = wallpaper::sample_desktop_theme();
+            initial_theme.fingerprint = wallpaper::wallpaper_fingerprint();
+
+            app.manage(AppState {
+                telemetry: Mutex::new(Telemetry::new()),
+                runtime: Mutex::new(SessionRuntime {
+                    config,
+                    ..SessionRuntime::default()
+                }),
+                adaptive_theme: Mutex::new(initial_theme),
+                store: Mutex::new(Some(connection)),
+                layout: Mutex::new(layout),
+                drag: Mutex::new(None),
+                last_state_save: Mutex::new(None),
+                hook_started: AtomicBool::new(false),
+                exiting: AtomicBool::new(false),
+                data_dir,
+            });
+
+            {
+                let state = app.state::<AppState>();
+                place_desktop_widgets(app.handle(), &state, false);
+            }
+
+            if let Err(error) = app.global_shortcut().register("Alt+Shift+G") {
+                eprintln!("global shortcut registration failed: {error}");
+            }
+
+            let show = MenuItem::with_id(app, "show", "打开完整界面", true, None::<&str>)?;
+            let hide = MenuItem::with_id(app, "hide", "收起完整界面", true, None::<&str>)?;
+            let ghost = MenuItem::with_id(app, "ghost", "切换计时器穿透 (Alt+Shift+G)", true, None::<&str>)?;
+            let reset = MenuItem::with_id(app, "reset", "重置右侧组件位置", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出澄镜专注", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &hide, &ghost, &reset, &quit])?;
+            let tray = TrayIconBuilder::new()
+                .icon(
+                    app.default_window_icon()
+                        .cloned()
+                        .ok_or_else(|| "missing app icon".to_string())?,
+                )
+                .tooltip("澄镜专注 · LuminaDesk")
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            let _ = open_main(app.clone(), state, None);
+                        }
+                    }
+                    "hide" => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            let _ = hide_main(app.clone(), state);
+                        }
+                    }
+                    "ghost" => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            let next = { !state.runtime.lock().unwrap().ghost };
+                            apply_timer_ghost(app, &state, next);
+                            emit_desktop_state(app, &state);
+                        }
+                    }
+                    "reset" => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            place_desktop_widgets(app, &state, true);
+                        }
+                    }
+                    "quit" => {
+                        quit_application(app);
+                    }
+                    _ => {}
+                })
+                .build(app)?;
+            std::mem::forget(tray);
+
+            start_ticker(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            let app = window.app_handle();
+            match event {
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        record_window_layout(app, &state, window.label(), false);
+                    }
+                }
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    quit_application(app);
+                }
+                _ => {}
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            window_minimize,
+            window_close,
+            quit_app,
+            window_toggle_pin,
+            window_toggle_maximize,
+            window_drag_start,
+            window_drag_move,
+            window_drag_end,
+            open_main,
+            hide_main,
+            reset_widget_layout,
+            get_desktop_state,
+            set_focus_config,
+            start_focus,
+            toggle_pause,
+            finish_focus,
+            cancel_focus,
+            start_rest,
+            finish_rest,
+            snooze_drift,
+            set_timer_expanded,
+            set_ghost,
+            clear_latest_finished,
+            notify_settings_changed,
+            get_desktop_theme,
+            refresh_desktop_theme,
+            set_click_through,
+            start_telemetry,
+            pause_telemetry,
+            resume_telemetry,
+            snapshot_telemetry,
+            stop_telemetry,
+            list_sessions,
+            save_session,
+            get_recovery,
+            clear_recovery,
+            get_app_info,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running LuminaDesk");
+}
