@@ -21,8 +21,23 @@
         "decorations": false,
         "transparent": true,
         "shadow": false,
-        "visible": true,
+        "visible": false,
         "skipTaskbar": false
+      },
+      {
+        "label": "widget",
+        "title": "LuminaDesk Widget",
+        "url": "index.html?widget=1",
+        "width": 480,
+        "height": 340,
+        "x": 24,
+        "y": 24,
+        "transparent": true,
+        "decorations": false,
+        "resizable": false,
+        "skipTaskbar": true,
+        "shadow": false,
+        "visible": true
       }
     ],
     "security": {

@@ -6,6 +6,7 @@ declare global {
       isDesktop: boolean;
       platform: string;
       supportsAutoClickThrough?: boolean;
+      supportsDesktopWidget?: boolean;
       minimize: () => void;
       close: () => void;
       togglePin: () => Promise<boolean>;
@@ -33,6 +34,9 @@ declare global {
       stopTelemetry: () => Promise<TelemetrySummary>;
       onTelemetryTick: (callback: (payload: TelemetrySnapshot) => void) => void;
       offTelemetryTick: () => void;
+      getWidgetState: () => Promise<WidgetState>;
+      openMain: () => void;
+      hideMain: () => void;
       getRecovery: () => Promise<RecoveryRecord | null>;
       clearRecovery: () => Promise<boolean>;
       listSessions: () => Promise<Array<Record<string, unknown>>>;
@@ -51,6 +55,18 @@ declare global {
     deleteCount: number;
     clickCount: number;
     wheelCount: number;
+  }
+
+  interface WidgetState {
+    active: boolean;
+    paused: boolean;
+    elapsedSec: number;
+    kpm: number;
+    cpm: number;
+    netInput: number;
+    scene: string;
+    plannedSec: number;
+    curve: number[];
   }
 
   interface RecoveryRecord {

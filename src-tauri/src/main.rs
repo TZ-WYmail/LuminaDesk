@@ -53,6 +53,20 @@ struct AppInfo {
     platform: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WidgetState {
+    active: bool,
+    paused: bool,
+    elapsed_sec: u64,
+    kpm: u64,
+    cpm: u64,
+    net_input: u64,
+    scene: String,
+    planned_sec: u64,
+    curve: Vec<f64>,
+}
+
 #[derive(Clone)]
 struct DragState {
     start_x: f64,
@@ -541,6 +555,38 @@ fn clear_recovery(state: State<AppState>) -> bool {
 }
 
 #[tauri::command]
+fn get_widget_state(state: State<AppState>) -> WidgetState {
+    let telemetry = state.telemetry.lock().unwrap();
+    let snapshot = telemetry.snapshot();
+    let summary = telemetry.build_summary();
+    let meta = state.meta.lock().unwrap().clone().unwrap_or_default();
+    WidgetState {
+        active: snapshot.active,
+        paused: snapshot.paused,
+        elapsed_sec: snapshot.elapsed_sec,
+        kpm: snapshot.kpm,
+        cpm: snapshot.cpm,
+        net_input: summary.net_input,
+        scene: meta.scene,
+        planned_sec: meta.planned_sec,
+        curve: summary.curve,
+    }
+}
+
+#[tauri::command]
+fn open_main(app: tauri::AppHandle) -> Result<(), String> {
+    let window = main_window(&app)?;
+    window.show().map_err(|error| error.to_string())?;
+    let _ = window.unminimize();
+    window.set_focus().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn hide_main(app: tauri::AppHandle) -> Result<(), String> {
+    main_window(&app)?.hide().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn get_app_info() -> AppInfo {
     AppInfo {
         mode: "production".into(),
@@ -587,6 +633,17 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") {
                 let state = app.state::<AppState>();
                 restore_window_state(&window, &state);
+            }
+            if let Some(widget) = app.get_webview_window("widget") {
+                let _ = widget.set_always_on_bottom(true);
+                let _ = widget.set_skip_taskbar(true);
+                let _ = widget.set_position(PhysicalPosition::new(24, 24));
+                let widget_to_place = widget.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(350));
+                    let _ = widget_to_place.set_always_on_bottom(true);
+                    let _ = widget_to_place.set_position(PhysicalPosition::new(24, 24));
+                });
             }
             if let Err(error) = app.global_shortcut().register("Alt+Shift+G") {
                 eprintln!("global shortcut registration failed: {error}");
@@ -642,7 +699,11 @@ fn main() {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if let Some(state) = app.try_state::<AppState>() {
                         save_current_window_state(app, &state, true);
-                        if state.telemetry.lock().unwrap().active() {
+                        let has_widget = app.get_webview_window("widget").is_some();
+                        if has_widget {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        } else if state.telemetry.lock().unwrap().active() {
                             write_recovery(&state);
                         } else {
                             api.prevent_close();
@@ -674,6 +735,9 @@ fn main() {
             save_session,
             get_recovery,
             clear_recovery,
+            get_widget_state,
+            open_main,
+            hide_main,
             get_app_info,
         ])
         .run(tauri::generate_context!())
