@@ -3,7 +3,7 @@
 > **MVP 1.1 · Tauri 原生迁移版**  
 > 真实键鼠遥测 · 本地 SQLite · 崩溃恢复 · 1.4× 字号 · Linux deb **5.09MB**
 
-![正式版首屏（空库）](design/screenshots/dashboard-prod.webp)
+![桌面右侧透明玻璃双组件（默认启动形态）](design/screenshots/desktop-widgets.webp)
 
 ---
 
@@ -27,13 +27,19 @@ Tauri 版已安装到本机，应用菜单显示 **「澄镜专注」**。迁移
 - **按需弹出完整界面**：只有点击数据卡片时，才弹出透明玻璃样式的完整 App 主界面；点击标题栏「收起桌面」可回到桌面小组件
 - **彻底退出**：点击计时器 `×`、主界面关闭 `×` 或托盘「退出澄镜专注」会保存状态并彻底退出程序，不再驻留后台
 
-| 右上角玻璃主界面 | 置顶计时条 |
+| 专注实时双组件（置顶计时 + 实时数据） | 浅色壁纸自适应磨砂 |
 | --- | --- |
-| ![主界面](design/screenshots/dashboard-prod.webp) | ![计时条](design/screenshots/focus-collapsed.webp) |
+| ![专注实时双组件](design/screenshots/focus.webp) | ![浅色壁纸自适应](design/screenshots/adaptive-light.webp) |
 
-| 展开实时数据 | 真实复盘 |
+| 按需弹出完整主界面（`1240×800`） | 本地规则复盘 |
 | --- | --- |
-| ![数据面板](design/screenshots/focus.webp) | ![复盘](design/screenshots/recap-prod.webp) |
+| ![完整主界面](design/screenshots/dashboard-prod.webp) | ![本地规则复盘](design/screenshots/recap-prod.webp) |
+
+| 置顶计时器四态（展开调节 / 掉频提醒 / 专注 / 休息） | 外观自适应与隐私设置 |
+| --- | --- |
+| ![置顶计时器四态](design/screenshots/focus-collapsed.webp) | ![外观自适应与隐私设置](design/screenshots/settings.webp) |
+
+> 截图基于正式版界面与完整会话结构渲染；透明玻璃底色与主色调实时采样当前桌面壁纸（深色琉璃 / 浅色磨砂），实际运行背景为你当时的桌面。
 
 ---
 
@@ -67,7 +73,7 @@ Tauri 版已安装到本机，应用菜单显示 **「澄镜专注」**。迁移
 luminadesk
 ```
 
-或在应用菜单搜索 **「澄镜专注」**。启动后主界面出现在工作区右上角；开始专注会自动收起为置顶计时条。
+或在应用菜单搜索 **「澄镜专注」**。启动后在桌面右侧呈现置顶计时器与置底数据卡片；点击数据卡片可弹出完整主界面。
 
 安装包：
 
@@ -87,22 +93,6 @@ cd luminadesk/desktop
 ```
 
 AppImage：`desktop/release/LuminaDesk-1.1.0-x86_64.AppImage`（112MB）。
-
----
-
-## 界面
-
-| 首次启动 | 计时条（收起） |
-| --- | --- |
-| ![首屏](design/screenshots/dashboard-prod.webp) | ![收起](design/screenshots/focus-collapsed.webp) |
-
-| 展开实时数据面板 | 真实复盘 |
-| --- | --- |
-| ![数据面板](design/screenshots/focus.webp) | ![复盘](design/screenshots/recap-prod.webp) |
-
-> 主界面不再使用「壁纸 + 悬浮卡片」两层结构，改为一张全幅单层表面。  
-> 计时条与数据面板同样共用一张玻璃卡片；chevron 展开/收起。面板显示已专注、有效输入、KPM/CPM、进度与输入节奏。  
-> 截图使用真实采集数据；实际背景为你当时的桌面。
 
 ---
 
