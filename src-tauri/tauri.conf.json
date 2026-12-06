@@ -12,10 +12,10 @@
       {
         "label": "main",
         "title": "澄镜专注 · LuminaDesk",
-        "width": 1120,
-        "height": 860,
+        "width": 1680,
+        "height": 1150,
         "minWidth": 320,
-        "minHeight": 120,
+        "minHeight": 200,
         "center": true,
         "resizable": true,
         "decorations": false,

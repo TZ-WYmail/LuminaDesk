@@ -40,8 +40,7 @@ export function StudyHeatmap({
         <div
           className="heatmap-grid"
           style={{
-            gridTemplateColumns: `repeat(${columns.length}, 13px)`,
-            gridTemplateRows: "repeat(7, 13px)",
+            gridTemplateColumns: `repeat(${columns.length}, minmax(0, 1fr))`,
           }}
           role="grid"
           aria-label="每日学习时长热力图"

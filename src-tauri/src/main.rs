@@ -384,8 +384,8 @@ fn enter_compact(app: tauri::AppHandle, state: State<AppState>) -> Result<(), St
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "no monitor".to_string())?;
     let scale = monitor.scale_factor();
-    let width = (430.0 * scale) as i32;
-    let height = (172.0 * scale) as i32;
+    let width = (560.0 * scale) as i32;
+    let height = (260.0 * scale) as i32;
     let margin = (24.0 * scale) as i32;
     let x = monitor.position().x + monitor.size().width as i32 - width - margin;
     let y = monitor.position().y + monitor.size().height as i32 - height - margin;
@@ -454,10 +454,10 @@ fn set_compact_expanded(app: tauri::AppHandle, expanded: bool) -> Result<(), Str
     let scale = window.scale_factor().map_err(|error| error.to_string())?;
     let position = window.inner_position().map_err(|error| error.to_string())?;
     let size = window.inner_size().map_err(|error| error.to_string())?;
-    let height = if expanded { 336.0 } else { 172.0 };
+    let height = if expanded { 700.0 } else { 260.0 };
     let new_height = (height * scale) as i32;
     window
-        .set_size(PhysicalSize::new((430.0 * scale) as u32, new_height as u32))
+        .set_size(PhysicalSize::new((560.0 * scale) as u32, new_height as u32))
         .map_err(|error| error.to_string())?;
     window
         .set_position(PhysicalPosition::new(

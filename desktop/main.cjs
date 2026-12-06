@@ -33,9 +33,9 @@ let compactState = null;
 let isCompact = false;
 let saveStateTimer = null;
 
-const COMPACT_WIDTH = 430;
-const COMPACT_HEIGHT = 172;
-const COMPACT_EXPANDED_HEIGHT = 336;
+const COMPACT_WIDTH = 560;
+const COMPACT_HEIGHT = 260;
+const COMPACT_EXPANDED_HEIGHT = 700;
 
 function windowStatePath() {
   return path.join(app.getPath("userData"), "window-state.json");
@@ -102,8 +102,8 @@ function loadWindowState() {
       bounds: {
         x: Math.round(bounds.x),
         y: Math.round(bounds.y),
-        width: Math.max(980, Math.round(bounds.width)),
-        height: Math.max(720, Math.round(bounds.height)),
+        width: Math.max(1000, Math.round(bounds.width)),
+        height: Math.max(700, Math.round(bounds.height)),
       },
       maximized: Boolean(parsed.maximized),
     };
@@ -174,8 +174,8 @@ function createTray() {
 function createWindow() {
   const saved = loadWindowState();
   const area = screen.getPrimaryDisplay().workArea;
-  const width = saved?.bounds.width ?? 1120;
-  const height = saved?.bounds.height ?? 860;
+  const width = saved?.bounds.width ?? 1680;
+  const height = saved?.bounds.height ?? 1150;
   const x = saved?.bounds.x ?? Math.round(area.x + (area.width - width) / 2);
   const y = saved?.bounds.y ?? Math.round(area.y + (area.height - height) / 2);
 
@@ -184,8 +184,8 @@ function createWindow() {
     y,
     width,
     height,
-    minWidth: 980,
-    minHeight: 720,
+    minWidth: 1000,
+    minHeight: 700,
     show: false,
     frame: false,
     transparent: true,
@@ -355,7 +355,7 @@ function exitCompact() {
   }
   globalShortcut.unregister("Alt+Shift+G");
   mainWindow.setResizable(true);
-  mainWindow.setMinimumSize(980, 720);
+  mainWindow.setMinimumSize(1000, 700);
   mainWindow.setSkipTaskbar(false);
   mainWindow.setAlwaysOnTop(Boolean(compactState?.alwaysOnTop));
   if (compactState?.bounds) mainWindow.setBounds(compactState.bounds);

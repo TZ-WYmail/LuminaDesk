@@ -6,7 +6,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import type { FocusConfig, OnFinish } from "../types";
-import { formatClock, sceneById } from "../lib/data";
+import { formatClock, formatMinutes, sceneById } from "../lib/data";
 import { Icon } from "./icons";
 import { TimerRing } from "./TimerRing";
 import { Sparkline } from "./Sparkline";
@@ -42,6 +42,15 @@ export function FocusView({
   const [postureWatch, setPostureWatch] = useState(false);
   const [drift, setDrift] = useState(false);
   const [snoozed, setSnoozed] = useState(false);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [live, setLive] = useState({
+    elapsedSec: 0,
+    keyCount: 0,
+    typingKeys: 0,
+    deleteCount: 0,
+    clickCount: 0,
+    wheelCount: 0,
+  });
   const [capsulePos, setCapsulePos] = useState<{ x: number; y: number } | null>(
     null,
   );
@@ -163,6 +172,14 @@ export function FocusView({
       if (kpmSamplesRef.current.length > 2400) {
         kpmSamplesRef.current = kpmSamplesRef.current.slice(-2400);
       }
+      setLive({
+        elapsedSec: snapshot.elapsedSec,
+        keyCount: snapshot.keyCount,
+        typingKeys: snapshot.typingKeys,
+        deleteCount: snapshot.deleteCount,
+        clickCount: snapshot.clickCount,
+        wheelCount: snapshot.wheelCount,
+      });
       setTelemetry((previous) => ({
         kpm: snapshot.kpm,
         cpm: snapshot.cpm,
@@ -345,10 +362,10 @@ export function FocusView({
   useEffect(() => {
     if (!compact) return;
     window.luminaDesktop?.setCompactExpanded(
-      postureAlert || (drift && !ghost),
+      panelOpen || postureAlert || (drift && !ghost),
     );
     return () => window.luminaDesktop?.setCompactExpanded(false);
-  }, [compact, drift, ghost, postureAlert]);
+  }, [compact, drift, ghost, panelOpen, postureAlert]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -458,6 +475,14 @@ export function FocusView({
   const clock = `${String(now.getHours()).padStart(2, "0")}:${String(
     now.getMinutes(),
   ).padStart(2, "0")}`;
+  const netInput = Math.max(
+    0,
+    Math.round(live.typingKeys / 2.5) - live.deleteCount,
+  );
+  const sessionStart = new Date(Date.now() - elapsed * 1000);
+  const startClock = `${String(sessionStart.getHours()).padStart(2, "0")}:${String(
+    sessionStart.getMinutes(),
+  ).padStart(2, "0")}`;
 
   return (
     <div className={`focus-view ${ghost ? "is-ghost" : ""}`}>
@@ -538,8 +563,8 @@ export function FocusView({
         >
           <div className="cap-timer">
             <TimerRing
-              size={44}
-              stroke={2.3}
+              size={72}
+              stroke={3}
               progress={progress}
               className="timer-ring--mini"
             >
@@ -566,6 +591,16 @@ export function FocusView({
               title={postureWatch ? "坐姿提醒：肩颈前倾" : "坐姿良好"}
             />
           )}
+          <button
+            type="button"
+            className={`cap-panel-toggle ${panelOpen ? "is-open" : ""}`}
+            onClick={() => setPanelOpen((previous) => !previous)}
+            title={panelOpen ? "收起本轮数据" : "展开本轮数据"}
+            aria-label={panelOpen ? "收起本轮数据" : "展开本轮数据"}
+            aria-expanded={panelOpen}
+          >
+            <Icon name="chevron-down" size={15} />
+          </button>
           <div className="cap-actions">
             <button
               type="button"
@@ -585,6 +620,74 @@ export function FocusView({
             </button>
           </div>
         </div>
+
+        {panelOpen && (
+          <section className="capsule-panel" aria-label="本轮实时数据">
+            <header className="capsule-panel__head">
+              <div>
+                <span className="eyebrow">LIVE SESSION</span>
+                <b>本轮数据</b>
+              </div>
+              <button type="button" onClick={() => setPanelOpen(false)}>
+                收起
+                <Icon name="chevron-down" size={13} />
+              </button>
+            </header>
+
+            <div className="capsule-panel__grid">
+              <div>
+                <span>已专注</span>
+                <b>{formatClock(elapsed)}</b>
+              </div>
+              <div>
+                <span>有效输入</span>
+                <b>{netInput.toLocaleString("zh-CN")}</b>
+                <em>字</em>
+              </div>
+              <div>
+                <span>实时 KPM</span>
+                <b>{telemetry.kpm}</b>
+              </div>
+              <div>
+                <span>实时 CPM</span>
+                <b>{telemetry.cpm}</b>
+              </div>
+            </div>
+
+            <div className="capsule-panel__progress">
+              <div>
+                <span>{config.countUp ? "正计时" : "本轮进度"}</span>
+                <b>{Math.round(progress * 100)}%</b>
+              </div>
+              <span className="capsule-panel__bar">
+                <i style={{ width: `${Math.round(progress * 100)}%` }} />
+              </span>
+            </div>
+
+            <div className="capsule-panel__chart">
+              <div>
+                <span>输入节奏</span>
+                <small>最近 24 秒 KPM</small>
+              </div>
+              <Sparkline
+                data={telemetry.history}
+                width={380}
+                height={46}
+              />
+            </div>
+
+            <footer className="capsule-panel__foot">
+              <span>
+                <i className="rec-dot" />
+                {scene.name} · {startClock} 开始
+              </span>
+              <span>
+                按键 {live.keyCount} · 删除 {live.deleteCount} · 点击{" "}
+                {live.clickCount}
+              </span>
+            </footer>
+          </section>
+        )}
 
         {postureAlert && (
           <div className="capsule-toast capsule-toast--posture" role="status">

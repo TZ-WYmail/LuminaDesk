@@ -1,7 +1,7 @@
 # 澄镜专注 · LuminaDesk
 
 > **MVP 1.1 · Tauri 原生迁移版**  
-> 真实键鼠遥测 · 本地 SQLite · 崩溃恢复 · Linux deb **5.09MB**
+> 真实键鼠遥测 · 本地 SQLite · 崩溃恢复 · 2× 字号 · Linux deb **5.09MB**
 
 ![正式版首屏（空库）](design/screenshots/dashboard-prod.webp)
 
@@ -22,8 +22,8 @@ Tauri 版已安装到本机，应用菜单显示 **「澄镜专注」**。迁移
 
 | 能力 | Tauri | Electron | 说明 |
 | --- | --- | --- | --- |
-| 独立桌面窗口 / 标题栏 | ✅ | ✅ | 无浏览器页面 |
-| 透明悬浮胶囊 430×172 | ✅ | ✅ | 置顶、拖拽、贴边 |
+| 独立桌面窗口 / 标题栏 | ✅ | ✅ | 1680×1150 默认窗口，2× 字号 |
+| 透明悬浮胶囊 560×260 | ✅ | ✅ | 置顶、拖拽、贴边；点击计时条 chevron 展开 560×700 数据面板 |
 | 全局键鼠计数 | ✅ `rdev` | ✅ `uiohook` | 只读 keycode，不读字符 |
 | KPM / CPM | ✅ | ✅ | 最近 60 秒滑动窗口 |
 | 有效输入估算 | ✅ | ✅ | 2.5 键/字，扣除删除 |
@@ -73,15 +73,16 @@ AppImage：`desktop/release/LuminaDesk-1.1.0-x86_64.AppImage`（112MB）。
 
 ## 界面
 
-| 首次启动 | 悬浮胶囊 |
+| 首次启动 | 计时条（收起） |
 | --- | --- |
-| ![首屏](design/screenshots/dashboard-prod.webp) | ![胶囊](design/screenshots/focus.webp) |
+| ![首屏](design/screenshots/dashboard-prod.webp) | ![收起](design/screenshots/focus-collapsed.webp) |
 
-| 真实复盘 | 崩溃恢复 |
+| 展开实时数据面板 | 真实复盘 |
 | --- | --- |
-| ![复盘](design/screenshots/recap-prod.webp) | ![恢复](design/screenshots/recovery.webp) |
+| ![数据面板](design/screenshots/focus.webp) | ![复盘](design/screenshots/recap-prod.webp) |
 
-> 胶囊截图为悬浮态合成示意；实际背景为你当时的桌面。
+> 计时条右侧 chevron 展开/收起数据面板；面板显示已专注、有效输入、KPM/CPM、进度与输入节奏。  
+> 截图使用真实采集数据；实际背景为你当时的桌面。
 
 ---
 
