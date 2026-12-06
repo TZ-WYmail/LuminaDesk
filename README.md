@@ -156,6 +156,7 @@ pnpm dist:linux
 ## 文档
 
 - [Tauri 迁移记录](docs/TAURI_MIGRATION.md)
+- [发布管理与环境隔离手册](docs/RELEASE_MANUAL.md)
 - [开发环境状态](docs/ENVIRONMENT.md)
 - [MVP 发布说明](docs/MVP_RELEASE.md)
 - [产品需求 PRD](docs/PRD.md)
