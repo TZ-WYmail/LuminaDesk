@@ -56,7 +56,7 @@ pnpm --dir desktop dist:linux
 bash scripts/collect-release-assets.sh production "$version" src-tauri/target/release/bundle /tmp/lumina-production
 ```
 
-Staging 使用 AppImage。GitHub Actions 在 PR、`main` 推送和手动触发时上传 `lumina-staging` artifact。其文件包括两个 AppImage 和 `SHA256SUMS`。也可推送 `v1.2.0-beta.1` 这类预发布标签生成 Staging artifact。AppImage 在缺少 FUSE 的机器上可以用 `--appimage-extract-and-run` 启动。
+Staging 使用 AppImage。GitHub Actions 在 PR、`main` 或短分支推送及手动触发时上传 `lumina-staging` artifact。其文件包括两个 AppImage 和 `SHA256SUMS`。也可推送 `v1.2.0-beta.1` 这类预发布标签生成 Staging artifact。AppImage 在缺少 FUSE 的机器上可以用 `--appimage-extract-and-run` 启动。
 
 ## 正式发布
 
