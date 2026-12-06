@@ -175,9 +175,9 @@ function createWindow() {
   const saved = loadWindowState();
   const area = screen.getPrimaryDisplay().workArea;
   const width = saved?.bounds.width ?? 1500;
-  const height = saved?.bounds.height ?? 950;
-  const x = saved?.bounds.x ?? Math.round(area.x + (area.width - width) / 2);
-  const y = saved?.bounds.y ?? Math.round(area.y + (area.height - height) / 2);
+  const height = saved?.bounds.height ?? 900;
+  const x = saved?.bounds.x ?? Math.round(area.x + area.width - width - 24);
+  const y = saved?.bounds.y ?? Math.round(area.y + 24);
 
   mainWindow = new BrowserWindow({
     x,

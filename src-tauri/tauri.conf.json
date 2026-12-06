@@ -13,7 +13,7 @@
         "label": "main",
         "title": "澄镜专注 · LuminaDesk",
         "width": 1500,
-        "height": 950,
+        "height": 900,
         "minWidth": 320,
         "minHeight": 200,
         "center": true,
@@ -21,23 +21,8 @@
         "decorations": false,
         "transparent": true,
         "shadow": false,
-        "visible": false,
+        "visible": true,
         "skipTaskbar": false
-      },
-      {
-        "label": "widget",
-        "title": "LuminaDesk Widget",
-        "url": "index.html?widget=1",
-        "width": 480,
-        "height": 340,
-        "x": 24,
-        "y": 24,
-        "transparent": true,
-        "decorations": false,
-        "resizable": false,
-        "skipTaskbar": true,
-        "shadow": false,
-        "visible": true
       }
     ],
     "security": {

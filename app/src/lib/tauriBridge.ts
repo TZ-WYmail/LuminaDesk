@@ -17,7 +17,6 @@ export function installTauriBridge() {
     isDesktop: true,
     platform: "linux",
     supportsAutoClickThrough: false,
-    supportsDesktopWidget: true,
     minimize: () => fire("window_minimize"),
     close: () => fire("window_close"),
     togglePin: () => invoke("window_toggle_pin") as Promise<boolean>,
@@ -87,9 +86,6 @@ export function installTauriBridge() {
       tickUnlisten?.();
       tickUnlisten = null;
     },
-    getWidgetState: () => invoke("get_widget_state") as Promise<WidgetState>,
-    openMain: () => fire("open_main"),
-    hideMain: () => fire("hide_main"),
     getRecovery: () => invoke("get_recovery") as Promise<RecoveryRecord | null>,
     clearRecovery: () => invoke("clear_recovery") as Promise<boolean>,
     listSessions: () => invoke("list_sessions") as Promise<Array<Record<string, unknown>>>,

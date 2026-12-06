@@ -76,7 +76,6 @@ function readSessions(): Session[] {
 
 export default function App() {
   const desktopShell = Boolean(window.luminaDesktop?.isDesktop);
-  const desktopWidget = Boolean(window.luminaDesktop?.supportsDesktopWidget);
   const [settings, setSettings] = useState<Settings>(() =>
     readObject(SETTINGS_KEY, DEFAULT_SETTINGS),
   );
@@ -102,7 +101,7 @@ export default function App() {
     [baseDays, localSessions],
   );
   const isCompact =
-    desktopShell && view === "focus" && settings.compactFocus && !desktopWidget;
+    desktopShell && view === "focus" && settings.compactFocus;
 
   useEffect(() => {
     if (!productionMode) return;
@@ -273,12 +272,9 @@ export default function App() {
   const startFocus = useCallback(() => {
     setSettingsOpen(false);
     setRecap(null);
-    if (settings.compactFocus && !desktopWidget) {
-      window.luminaDesktop?.enterCompact();
-    }
+    if (settings.compactFocus) window.luminaDesktop?.enterCompact();
     setView("focus");
-    if (desktopWidget) window.luminaDesktop?.hideMain();
-  }, [desktopWidget, settings.compactFocus]);
+  }, [settings.compactFocus]);
 
   const cancelFocus = useCallback(() => {
     window.luminaDesktop?.exitCompact();
