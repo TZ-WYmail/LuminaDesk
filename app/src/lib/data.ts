@@ -38,25 +38,51 @@ export const SCENES: Scene[] = [
 
 export const ACCENTS: Record<
   AccentId,
-  { name: string; hex: string; rgb: string; glow: string }
+  {
+    name: string;
+    hex: string;
+    rgb: string;
+    glow: string;
+    lightHex: string;
+    lightRgb: string;
+    lightGlow: string;
+  }
 > = {
+  auto: {
+    name: "跟随桌面",
+    hex: "#9fe8f2",
+    rgb: "159, 232, 242",
+    glow: "rgba(118, 218, 235, 0.45)",
+    lightHex: "#0b7a8c",
+    lightRgb: "11, 122, 140",
+    lightGlow: "rgba(11, 122, 140, 0.28)",
+  },
   glacier: {
     name: "冰川白",
     hex: "#9fe8f2",
     rgb: "159, 232, 242",
     glow: "rgba(118, 218, 235, 0.45)",
+    lightHex: "#0b7a8c",
+    lightRgb: "11, 122, 140",
+    lightGlow: "rgba(11, 122, 140, 0.28)",
   },
   midnight: {
     name: "午夜蓝",
     hex: "#a6b8ff",
     rgb: "166, 184, 255",
     glow: "rgba(126, 150, 255, 0.42)",
+    lightHex: "#3b4cc0",
+    lightRgb: "59, 76, 192",
+    lightGlow: "rgba(59, 76, 192, 0.28)",
   },
   gold: {
     name: "暖金微光",
     hex: "#f3ce93",
     rgb: "243, 206, 147",
     glow: "rgba(243, 190, 115, 0.4)",
+    lightHex: "#a85d05",
+    lightRgb: "168, 93, 5",
+    lightGlow: "rgba(168, 93, 5, 0.28)",
   },
 };
 
@@ -64,13 +90,81 @@ export const DEFAULT_SETTINGS: Settings = {
   glassAlpha: 0.16,
   radius: 28,
   blur: 26,
-  accent: "glacier",
+  accent: "auto",
+  autoAdapt: true,
   autoSnap: true,
   lowPower: true,
   compactFocus: true,
   timelapse: true,
   posture: true,
 };
+
+export const SETTINGS_STORAGE_KEY = "luminadesk.settings";
+
+export function readStoredSettings(): Settings {
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<Settings>) };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+const clampAlpha = (value: number, min: number, max: number) =>
+  Math.min(max, Math.max(min, value));
+
+export function applyThemeVars(
+  settings: Settings,
+  adaptive?: AdaptiveTheme | null,
+) {
+  const root = document.documentElement;
+  const useAdaptive = Boolean(settings.autoAdapt && adaptive);
+  const tone: "dark" | "light" = useAdaptive && adaptive ? adaptive.tone : "dark";
+  root.dataset.surfaceTone = tone;
+
+  const userBias = (settings.glassAlpha - 0.16) * 0.7;
+  const baseWidgetAlpha = useAdaptive && adaptive ? adaptive.widgetAlpha : 0.68;
+  const baseTimerAlpha = useAdaptive && adaptive ? adaptive.timerAlpha : 0.78;
+  const baseMainAlpha = useAdaptive && adaptive ? adaptive.mainAlpha : 0.84;
+
+  const widgetAlpha = clampAlpha(baseWidgetAlpha + userBias, 0.48, 0.92);
+  const timerAlpha = clampAlpha(baseTimerAlpha + userBias, 0.56, 0.94);
+  const mainAlpha = clampAlpha(baseMainAlpha + userBias * 0.6, 0.68, 0.96);
+
+  const baseRgb =
+    useAdaptive && adaptive
+      ? adaptive.baseRgb.join(", ")
+      : "18, 34, 44";
+  const surfaceRgb =
+    useAdaptive && adaptive
+      ? adaptive.surfaceRgb.join(", ")
+      : "8, 19, 27";
+
+  const preset = ACCENTS[settings.accent] ?? ACCENTS.auto;
+  let accentHex = tone === "light" ? preset.lightHex : preset.hex;
+  let accentRgb = tone === "light" ? preset.lightRgb : preset.rgb;
+  let accentGlow = tone === "light" ? preset.lightGlow : preset.glow;
+
+  if (settings.accent === "auto" && useAdaptive && adaptive) {
+    accentHex = adaptive.accentHex;
+    accentRgb = adaptive.accentRgb;
+    accentGlow = adaptive.accentGlow;
+  }
+
+  root.style.setProperty("--glass-alpha", String(settings.glassAlpha));
+  root.style.setProperty("--widget-alpha", widgetAlpha.toFixed(3));
+  root.style.setProperty("--timer-alpha", timerAlpha.toFixed(3));
+  root.style.setProperty("--main-alpha", mainAlpha.toFixed(3));
+  root.style.setProperty("--glass-base-rgb", baseRgb);
+  root.style.setProperty("--glass-surface-rgb", surfaceRgb);
+  root.style.setProperty("--radius", `${settings.radius}px`);
+  root.style.setProperty("--blur", `${settings.blur}px`);
+  root.style.setProperty("--accent", accentHex);
+  root.style.setProperty("--accent-strong", accentHex);
+  root.style.setProperty("--accent-rgb", accentRgb);
+  root.style.setProperty("--accent-glow", accentGlow);
+}
 
 export const DEFAULT_CONFIG: FocusConfig = {
   durationMin: 25,
@@ -556,10 +650,27 @@ export function createLiveRecap(
       : [0]
     : curve;
 
+  const analysisCurve = stats ? realCurve : curve;
+  const analysisPoints = analysisCurve.length;
+  const analysisAvg =
+    analysisCurve.reduce((sum, n) => sum + n, 0) / Math.max(1, analysisPoints);
+  const analysisVariance =
+    analysisCurve.reduce((sum, n) => sum + (n - analysisAvg) ** 2, 0) /
+    Math.max(1, analysisPoints);
+  const analysisThirdCount = Math.max(1, Math.floor(analysisPoints / 3));
+  const analysisFirstThird =
+    analysisCurve
+      .slice(0, analysisThirdCount)
+      .reduce((a, b) => a + b, 0) / analysisThirdCount;
+  const analysisLastThird =
+    analysisCurve
+      .slice(-analysisThirdCount)
+      .reduce((a, b) => a + b, 0) / analysisThirdCount;
+
   let markerIndex = 0;
   let largestDrop = 0;
-  for (let i = 2; i < curve.length; i += 1) {
-    const drop = curve[i - 1] - curve[i];
+  for (let i = 2; i < analysisPoints; i += 1) {
+    const drop = analysisCurve[i - 1] - analysisCurve[i];
     if (drop > largestDrop) {
       largestDrop = drop;
       markerIndex = i;
@@ -571,9 +682,9 @@ export function createLiveRecap(
       ? "样本不足"
       : deleteRate > 0.16
         ? "高频改稿攻坚型"
-        : lastThird > firstThird * 1.16
+        : analysisLastThird > analysisFirstThird * 1.16
           ? "渐入佳境型"
-          : variance > 0.035
+          : analysisVariance > 0.035
             ? "轻度分心波动型"
             : "稳定输出型";
 
@@ -589,8 +700,8 @@ export function createLiveRecap(
             : "输出平稳，注意力耐力良好";
 
   const markerMinute = Math.min(minutes, markerIndex + 1);
-  const firstHalf = Math.round(firstThird * 100);
-  const lastHalf = Math.round(lastThird * 100);
+  const firstHalf = Math.round(analysisFirstThird * 100);
+  const lastHalf = Math.round(analysisLastThird * 100);
   const diagnosis =
     minutes < 10
       ? `本轮只有 ${minutes} 分钟，样本还不足以判断节奏。先完成一个完整的 25 分钟番茄钟，再来看趋势。`
@@ -599,7 +710,7 @@ export function createLiveRecap(
         : tag === "渐入佳境型"
           ? `前段启动略慢，第 ${markerMinute} 分钟后输出稳步抬升，后三分之一比开局高 ${Math.max(0, lastHalf - firstHalf)}%。注意力是逐渐收束的，下次把最难的段落放到 15 分钟之后。`
           : tag === "轻度分心波动型"
-            ? `曲线有 ${Math.max(2, Math.round(variance * 260))} 次明显起伏，第 ${markerMinute} 分钟出现一次回落，随后回到轨道。整体不算失控，但可以试着把手机移出视线。`
+            ? `曲线有 ${Math.max(2, Math.round(analysisVariance * 260))} 次明显起伏，第 ${markerMinute} 分钟出现一次回落，随后回到轨道。整体不算失控，但可以试着把手机移出视线。`
             : `输出曲线整体平稳，波动很小。第 ${markerMinute} 分钟有一次短暂停顿，更像是在思考而不是分心。保持这个节奏，下一轮可以适当加长 10 分钟。`;
 
   const postureNote = stats

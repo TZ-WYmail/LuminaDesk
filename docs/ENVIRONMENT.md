@@ -23,7 +23,7 @@
 验证：
 
 ```bash
-cd /home/tz-legion/桌面/project/luminadesk
+cd /home/tz-legion/桌面/project/LuminaDesk
 ~/.cargo/bin/cargo tauri info
 ```
 

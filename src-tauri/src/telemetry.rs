@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_EVENTS: usize = 8192;
+const MAX_SAMPLES: usize = 2400;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EventKind {
@@ -15,6 +16,12 @@ enum EventKind {
 struct EventRecord {
     at: Instant,
     kind: EventKind,
+}
+
+struct RhythmSample {
+    elapsed_sec: u64,
+    kpm: u64,
+    cpm: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,6 +61,8 @@ pub struct Telemetry {
     paused_total: Duration,
     pressed: HashSet<String>,
     events: VecDeque<EventRecord>,
+    samples: VecDeque<RhythmSample>,
+    last_sample_sec: Option<u64>,
     keys: u64,
     typing: u64,
     deletes: u64,
@@ -72,6 +81,10 @@ impl Telemetry {
         self.active
     }
 
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
     pub fn started_ms(&self) -> Option<u128> {
         self.started_ms
     }
@@ -83,6 +96,8 @@ impl Telemetry {
         self.clicks = 0;
         self.wheels = 0;
         self.events.clear();
+        self.samples.clear();
+        self.last_sample_sec = None;
         self.minute_keys.clear();
         self.minute_clicks.clear();
         self.pressed.clear();
@@ -124,6 +139,8 @@ impl Telemetry {
         self.paused = false;
         self.start = None;
         self.paused_at = None;
+        self.samples.clear();
+        self.last_sample_sec = None;
         summary
     }
 
@@ -137,7 +154,7 @@ impl Telemetry {
                     return;
                 }
                 let id = format!("{key:?}");
-                if !self.pressed.insert(id.clone()) {
+                if !self.pressed.insert(id) {
                     return;
                 }
                 self.keys += 1;
@@ -167,6 +184,63 @@ impl Telemetry {
         }
     }
 
+    pub fn record_sample(&mut self) {
+        if !self.active || self.paused {
+            return;
+        }
+        let snapshot = self.snapshot();
+        if self.last_sample_sec == Some(snapshot.elapsed_sec) {
+            return;
+        }
+        self.last_sample_sec = Some(snapshot.elapsed_sec);
+        self.samples.push_back(RhythmSample {
+            elapsed_sec: snapshot.elapsed_sec,
+            kpm: snapshot.kpm,
+            cpm: snapshot.cpm,
+        });
+        if self.samples.len() > MAX_SAMPLES {
+            self.samples.pop_front();
+        }
+    }
+
+    pub fn check_drift(&self) -> bool {
+        if !self.active || self.paused {
+            return false;
+        }
+        let elapsed = self.elapsed_sec();
+        if elapsed < 300 {
+            return false;
+        }
+        let recent_start = elapsed.saturating_sub(180);
+        let mut baseline_sum = 0u64;
+        let mut baseline_count = 0usize;
+        let mut recent_kpm_sum = 0u64;
+        let mut recent_cpm_sum = 0u64;
+        let mut recent_count = 0usize;
+
+        for sample in &self.samples {
+            if sample.elapsed_sec <= 300 {
+                baseline_sum += sample.kpm;
+                baseline_count += 1;
+            }
+            if sample.elapsed_sec >= recent_start {
+                recent_kpm_sum += sample.kpm;
+                recent_cpm_sum += sample.cpm;
+                recent_count += 1;
+            }
+        }
+
+        if baseline_count < 30 || recent_count < 60 {
+            return false;
+        }
+
+        let baseline = baseline_sum as f64 / baseline_count as f64;
+        let recent_kpm = recent_kpm_sum as f64 / recent_count as f64;
+        let recent_cpm = recent_cpm_sum as f64 / recent_count as f64;
+
+        baseline >= 25.0 && recent_kpm < baseline * 0.25 && recent_cpm < 3.0
+    }
+
     fn push(&mut self, kind: EventKind) {
         self.events.push_back(EventRecord {
             at: Instant::now(),
@@ -178,18 +252,17 @@ impl Telemetry {
     }
 
     fn minute_index(&self) -> u64 {
-        self.start
-            .map(|start| start.elapsed().as_secs() / 60)
-            .unwrap_or(0)
+        self.elapsed_sec() / 60
     }
 
-    fn elapsed_sec(&self) -> u64 {
+    pub fn elapsed_sec(&self) -> u64 {
         let Some(start) = self.start else {
             return 0;
         };
         let end = self.paused_at.unwrap_or_else(Instant::now);
-        let elapsed = end.saturating_duration_since(start).saturating_sub(self.paused_total);
-        elapsed.as_secs()
+        end.saturating_duration_since(start)
+            .saturating_sub(self.paused_total)
+            .as_secs()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -207,13 +280,15 @@ impl Telemetry {
                 wheel_count: self.wheels,
             };
         }
-        let cutoff = Instant::now() - Duration::from_secs(60);
+        let cutoff = Instant::now().checked_sub(Duration::from_secs(60));
         let mut keys = 0u64;
         let mut clicks = 0u64;
         let mut wheels = 0u64;
         for event in self.events.iter().rev() {
-            if event.at < cutoff {
-                break;
+            if let Some(cutoff) = cutoff {
+                if event.at < cutoff {
+                    break;
+                }
             }
             match event.kind {
                 EventKind::Key => keys += 1,
@@ -236,7 +311,12 @@ impl Telemetry {
     }
 
     pub fn build_summary(&self) -> Summary {
-        let snapshot = self.snapshot();
+        let mut snapshot = self.snapshot();
+        let effective_minutes = (snapshot.elapsed_sec.max(60) as f64) / 60.0;
+        snapshot.kpm = (self.keys as f64 / effective_minutes).round() as u64;
+        snapshot.cpm =
+            ((self.clicks as f64 + self.wheels as f64 * 0.5) / effective_minutes).round() as u64;
+
         let char_estimate = (self.typing as f64 / 2.5).round() as u64;
         let net_input = char_estimate.saturating_sub(self.deletes);
         let delete_rate = self.deletes as f64 / (char_estimate + self.deletes).max(1) as f64;
@@ -250,7 +330,7 @@ impl Telemetry {
         }
     }
 
-    fn curve(&self) -> Vec<f64> {
+    pub fn curve(&self) -> Vec<f64> {
         let minutes = ((self.elapsed_sec() as f64 / 60.0).ceil() as usize).max(1);
         let mut values: Vec<f64> = (0..minutes)
             .map(|minute| *self.minute_keys.get(&(minute as u64)).unwrap_or(&0) as f64)

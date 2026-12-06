@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import type { AccentId, Settings } from "../types";
 import { ACCENTS } from "../lib/data";
 import { Icon } from "./icons";
@@ -5,21 +6,35 @@ import { Toggle } from "./Toggle";
 
 export function SettingsPanel({
   settings,
+  adaptiveTheme,
   production,
   onChange,
+  onRefreshTheme,
   onClose,
   onExport,
   onReset,
   onToast,
 }: {
   settings: Settings;
+  adaptiveTheme?: AdaptiveTheme | null;
   production: boolean;
   onChange: (patch: Partial<Settings>) => void;
+  onRefreshTheme?: () => void;
   onClose: () => void;
   onExport: () => void;
   onReset: () => void;
   onToast: (message: string) => void;
 }) {
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopImmediatePropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onClose]);
   return (
     <div className="overlay-scrim overlay-scrim--drawer" onMouseDown={onClose}>
       <aside
@@ -45,9 +60,44 @@ export function SettingsPanel({
               <span>玻璃质感</span>
               <small>实时预览</small>
             </div>
+            <div className="settings-toggle-row">
+              <div>
+                <b>桌面色调自适应</b>
+                <span>根据桌面壁纸亮度与主色调自动调节玻璃底色与浓度</span>
+              </div>
+              <Toggle
+                checked={settings.autoAdapt}
+                onChange={(autoAdapt) => onChange({ autoAdapt })}
+                label="桌面色调自适应"
+              />
+            </div>
+            {adaptiveTheme && (
+              <div className="adaptive-status">
+                <i
+                  className="adaptive-status__swatch"
+                  style={{
+                    background: `rgb(${adaptiveTheme.dominantRgb.join(",")})`,
+                  }}
+                />
+                <span>
+                  {adaptiveTheme.tone === "light" ? "浅色磨砂" : "深色琉璃"} ·
+                  亮度 {Math.round(adaptiveTheme.meanLuma * 100)}% ·{" "}
+                  {adaptiveTheme.sourceLabel}
+                </span>
+                {onRefreshTheme && (
+                  <button
+                    type="button"
+                    className="adaptive-status__btn"
+                    onClick={onRefreshTheme}
+                  >
+                    重新采样
+                  </button>
+                )}
+              </div>
+            )}
             <label className="slider-row">
               <span>
-                背景不透明度
+                玻璃浓度 / 清晰度
                 <b>{Math.round(settings.glassAlpha * 100)}%</b>
               </span>
               <input
@@ -104,13 +154,21 @@ export function SettingsPanel({
                     aria-label={ACCENTS[key].name}
                     aria-pressed={settings.accent === key}
                   >
-                    <i style={{ background: ACCENTS[key].hex }} />
+                    <i
+                      style={{
+                        background:
+                          key === "auto"
+                            ? adaptiveTheme?.accentHex ??
+                              "conic-gradient(from 160deg, #9fe8f2, #a6b8ff, #f3ce93, #9fe8f2)"
+                            : ACCENTS[key].hex,
+                      }}
+                    />
                   </button>
                 ))}
               </div>
             </div>
             <p className="settings-note">
-              背景过亮时自动切换深色文字与暗调基底。
+              亮色或高纹理桌面将自动提高磨砂浓度并切换深色高对比文字。
             </p>
           </section>
 
@@ -142,15 +200,33 @@ export function SettingsPanel({
             </div>
             <div className="settings-toggle-row">
               <div>
-                <b>专注时收起为悬浮胶囊</b>
-                <span>窗口缩至 520×240 并置顶，可拖拽</span>
+                <b>专注时收起为桌面浮条</b>
+                <span>保留右侧置顶计时器与置底数据面板</span>
               </div>
               <Toggle
                 checked={settings.compactFocus}
                 onChange={(compactFocus) => onChange({ compactFocus })}
-                label="专注时收起为悬浮胶囊"
+                label="专注时收起为桌面浮条"
               />
             </div>
+            {window.luminaDesktop?.resetWidgetLayout && (
+              <div className="settings-toggle-row">
+                <div>
+                  <b>桌面组件位置</b>
+                  <span>恢复右侧置顶计时器与置底数据的默认停靠</span>
+                </div>
+                <button
+                  type="button"
+                  className="ghost-btn settings-inline-btn"
+                  onClick={() => {
+                    window.luminaDesktop?.resetWidgetLayout?.();
+                    onToast("已恢复桌面右侧默认位置");
+                  }}
+                >
+                  重置位置
+                </button>
+              </div>
+            )}
           </section>
 
           <section className="settings-section">
@@ -191,7 +267,13 @@ export function SettingsPanel({
               <button
                 type="button"
                 className="ghost-btn"
-                onClick={() => onToast("隐私说明已打开（原型演示）")}
+                onClick={() =>
+                  onToast(
+                    production
+                      ? "隐私规则：仅计数键鼠频次，无字符明文、无网络上报"
+                      : "隐私说明已打开（原型演示）",
+                  )
+                }
               >
                 <Icon name="shield" size={14} />
                 隐私说明

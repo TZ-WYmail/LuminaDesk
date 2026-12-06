@@ -6,6 +6,25 @@ let ghostUnlisten: (() => void) | null = null;
 let tickGeneration = 0;
 let ghostGeneration = 0;
 
+function listenEvent<T>(name: string, callback: (payload: T) => void): () => void {
+  let active = true;
+  let unlisten: (() => void) | null = null;
+  void listen<T>(name, (event) => {
+    if (active) callback(event.payload);
+  }).then((fn) => {
+    if (!active) {
+      fn();
+      return;
+    }
+    unlisten = fn;
+  });
+  return () => {
+    active = false;
+    unlisten?.();
+    unlisten = null;
+  };
+}
+
 export function installTauriBridge() {
   if (!isTauri() || window.luminaDesktop) return;
 
@@ -17,25 +36,30 @@ export function installTauriBridge() {
     isDesktop: true,
     platform: "linux",
     supportsAutoClickThrough: false,
+    supportsDesktopWidget: true,
     minimize: () => fire("window_minimize"),
     close: () => fire("window_close"),
+    quitApp: () => fire("quit_app"),
     togglePin: () => invoke("window_toggle_pin") as Promise<boolean>,
     toggleMaximize: () => invoke("window_toggle_maximize") as Promise<boolean>,
     dragStart: (x, y) => fire("window_drag_start", { x, y }),
     dragMove: (x, y) => fire("window_drag_move", { x, y }),
     dragEnd: () => fire("window_drag_end"),
-    enterCompact: () => fire("enter_compact"),
-    exitCompact: () => fire("exit_compact"),
-    setCompactExpanded: (expanded) => fire("set_compact_expanded", { expanded }),
+    enterCompact: () => undefined,
+    exitCompact: () => undefined,
+    setCompactExpanded: (expanded) => fire("set_timer_expanded", { expanded }),
     setClickThrough: (active) => fire("set_click_through", { active }),
     onGhostToggle: (callback) => {
       ghostGeneration += 1;
       const generation = ghostGeneration;
+      ghostUnlisten?.();
+      ghostUnlisten = null;
       void listen("ghost:toggle", () => callback()).then((unlisten) => {
         if (generation !== ghostGeneration) {
           unlisten();
           return;
         }
+        ghostUnlisten?.();
         ghostUnlisten = unlisten;
       });
     },
@@ -70,6 +94,8 @@ export function installTauriBridge() {
     onTelemetryTick: (callback) => {
       tickGeneration += 1;
       const generation = tickGeneration;
+      tickUnlisten?.();
+      tickUnlisten = null;
       void listen("telemetry:tick", (event) =>
         callback(event.payload as TelemetrySnapshot),
       ).then((unlisten) => {
@@ -86,6 +112,42 @@ export function installTauriBridge() {
       tickUnlisten?.();
       tickUnlisten = null;
     },
+    openMain: (view) => fire("open_main", view ? { view } : {}),
+    hideMain: () => fire("hide_main"),
+    resetWidgetLayout: () => fire("reset_widget_layout"),
+    getDesktopState: () => invoke("get_desktop_state") as Promise<DesktopState>,
+    setFocusConfig: (config) => invoke("set_focus_config", { config }) as Promise<DesktopState>,
+    startFocus: (config, hideMainWindow) =>
+      invoke("start_focus", {
+        config: config ?? null,
+        hideMainWindow: Boolean(hideMainWindow),
+      }) as Promise<DesktopState>,
+    togglePause: () => invoke("toggle_pause") as Promise<DesktopState>,
+    finishFocus: () => invoke("finish_focus") as Promise<FinishedSessionPayload | null>,
+    cancelFocus: () => invoke("cancel_focus") as Promise<DesktopState>,
+    startRest: (minutes) =>
+      invoke("start_rest", minutes != null ? { minutes } : {}) as Promise<DesktopState>,
+    finishRest: () => invoke("finish_rest") as Promise<DesktopState>,
+    snoozeDrift: (minutes) => invoke("snooze_drift", { minutes }) as Promise<DesktopState>,
+    setTimerExpanded: (expanded) => fire("set_timer_expanded", { expanded }),
+    setGhost: (active) =>
+      invoke("set_ghost", active != null ? { active } : {}) as Promise<boolean>,
+    clearLatestFinished: () => fire("clear_latest_finished"),
+    notifySettingsChanged: (settings) => fire("notify_settings_changed", { settings }),
+    getDesktopTheme: () => invoke("get_desktop_theme") as Promise<AdaptiveTheme>,
+    refreshDesktopTheme: () => invoke("refresh_desktop_theme") as Promise<AdaptiveTheme>,
+    onAdaptiveTheme: (callback) => listenEvent<AdaptiveTheme>("theme:adaptive", callback),
+    onFocusState: (callback) => listenEvent<DesktopState>("focus:state", callback),
+    onFocusFinished: (callback) =>
+      listenEvent<FinishedSessionPayload>("focus:finished", callback),
+    onRestFinished: (callback) => listenEvent<void>("rest:finished", () => callback()),
+    onSessionsUpdated: (callback) =>
+      listenEvent<void>("sessions:updated", () => callback()),
+    onRecoveryUpdated: (callback) =>
+      listenEvent<void>("recovery:updated", () => callback()),
+    onSettingsUpdated: (callback) =>
+      listenEvent<Record<string, unknown>>("settings:updated", callback),
+    onMainNavigate: (callback) => listenEvent<string>("main:navigate", callback),
     getRecovery: () => invoke("get_recovery") as Promise<RecoveryRecord | null>,
     clearRecovery: () => invoke("clear_recovery") as Promise<boolean>,
     listSessions: () => invoke("list_sessions") as Promise<Array<Record<string, unknown>>>,

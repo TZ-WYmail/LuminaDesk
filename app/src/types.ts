@@ -1,5 +1,5 @@
 export type SceneId = "writing" | "reading" | "paper";
-export type AccentId = "glacier" | "midnight" | "gold";
+export type AccentId = "auto" | "glacier" | "midnight" | "gold";
 export type ViewState = "dashboard" | "focus" | "recap" | "rest";
 
 export interface Scene {
@@ -38,6 +38,7 @@ export interface Settings {
   radius: number;
   blur: number;
   accent: AccentId;
+  autoAdapt: boolean;
   autoSnap: boolean;
   lowPower: boolean;
   compactFocus: boolean;

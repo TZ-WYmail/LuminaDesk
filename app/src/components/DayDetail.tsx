@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import type { DayRecord } from "../types";
 import {
   formatDateCN,
@@ -25,6 +26,16 @@ export function DayDetail({
   production: boolean;
   onClose: () => void;
 }) {
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopImmediatePropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onClose]);
   const totals = totalsForDay(day);
   const empty = day.sessions.length === 0;
   return (

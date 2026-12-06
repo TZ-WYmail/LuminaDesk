@@ -6,7 +6,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import type { FocusConfig, OnFinish } from "../types";
-import { formatClock, formatMinutes, sceneById } from "../lib/data";
+import { formatClock, sceneById } from "../lib/data";
 import { Icon } from "./icons";
 import { TimerRing } from "./TimerRing";
 import { Sparkline } from "./Sparkline";
@@ -20,23 +20,29 @@ export function FocusView({
   production,
   compact,
   autoSnap,
+  externalState,
   onFinish,
   onCancel,
+  onCollapse,
   onToast,
 }: {
   config: FocusConfig;
   production: boolean;
   compact: boolean;
   autoSnap: boolean;
+  externalState?: DesktopState | null;
   onFinish: OnFinish;
   onCancel: () => void;
+  onCollapse?: () => void;
   onToast: (message: string) => void;
 }) {
-  const scene = sceneById(config.scene);
-  const durationSec = config.durationMin * 60;
+  const syncedMode = Boolean(externalState);
+  const scene = sceneById(externalState?.scene ?? config.scene);
+  const durationSec = (externalState?.durationMin ?? config.durationMin) * 60;
   const [elapsed, setElapsed] = useState(0);
   const elapsedRef = useRef(0);
   const [paused, setPaused] = useState(false);
+  const wasPausedRef = useRef(false);
   const [ghost, setGhost] = useState(false);
   const [postureAlert, setPostureAlert] = useState(false);
   const [postureWatch, setPostureWatch] = useState(false);
@@ -70,16 +76,48 @@ export function FocusView({
     Array<{ t: number; kpm: number; cpm: number }>
   >([]);
   const lastGhostToggleRef = useRef(0);
+  const viewRef = useRef<HTMLDivElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
   const capsuleRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{
-    dx: number;
-    dy: number;
+    startClientX: number;
+    startClientY: number;
+    originX: number;
+    originY: number;
     width: number;
     height: number;
+    maxX: number;
+    maxY: number;
     moved: boolean;
   } | null>(null);
 
+  useEffect(() => {
+    if (!externalState) return;
+    setElapsed(externalState.elapsedSec);
+    elapsedRef.current = externalState.elapsedSec;
+    setPaused(externalState.paused);
+    setGhost(externalState.ghost);
+    setDrift(externalState.driftAlert);
+    setLive({
+      elapsedSec: externalState.elapsedSec,
+      keyCount: externalState.keyCount,
+      typingKeys: externalState.typingKeys,
+      deleteCount: externalState.deleteCount,
+      clickCount: externalState.clickCount,
+      wheelCount: externalState.wheelCount,
+    });
+    setTelemetry((previous) => ({
+      kpm: externalState.kpm,
+      cpm: externalState.cpm,
+      history: [...previous.history.slice(-23), externalState.kpm],
+    }));
+  }, [externalState]);
+
   const finish = useCallback(() => {
+    if (syncedMode) {
+      void window.luminaDesktop?.finishFocus?.();
+      return;
+    }
     if (finishedRef.current) return;
     finishedRef.current = true;
     const seconds = clamp(elapsedRef.current, 1, config.countUp ? 86_400 : durationSec);
@@ -136,10 +174,11 @@ export function FocusView({
     durationSec,
     onFinish,
     production,
+    syncedMode,
   ]);
 
   useEffect(() => {
-    if (paused) return;
+    if (syncedMode || paused) return;
     let last = performance.now();
     const timer = window.setInterval(() => {
       const now = performance.now();
@@ -152,16 +191,17 @@ export function FocusView({
       });
     }, 250);
     return () => window.clearInterval(timer);
-  }, [paused]);
+  }, [paused, syncedMode]);
 
   useEffect(() => {
-    if (!config.countUp && elapsed >= durationSec) finish();
-  }, [config.countUp, durationSec, elapsed, finish]);
+    if (!syncedMode && !config.countUp && elapsed >= durationSec) finish();
+  }, [config.countUp, durationSec, elapsed, finish, syncedMode]);
 
   useEffect(() => {
-    if (!production || !window.luminaDesktop) return;
+    if (syncedMode || !production || !window.luminaDesktop) return;
     const api = window.luminaDesktop;
     let alive = true;
+    telemetryStoppedRef.current = false;
     const applySnapshot = (snapshot: TelemetrySnapshot) => {
       if (!alive) return;
       kpmSamplesRef.current.push({
@@ -220,17 +260,22 @@ export function FocusView({
     durationSec,
     onToast,
     production,
+    syncedMode,
   ]);
 
   useEffect(() => {
-    if (!production) return;
-    if (paused) window.luminaDesktop?.pauseTelemetry();
-    else window.luminaDesktop?.resumeTelemetry();
-  }, [paused, production]);
+    if (syncedMode || !production) return;
+    if (paused) {
+      wasPausedRef.current = true;
+      window.luminaDesktop?.pauseTelemetry();
+    } else if (wasPausedRef.current) {
+      wasPausedRef.current = false;
+      window.luminaDesktop?.resumeTelemetry();
+    }
+  }, [paused, production, syncedMode]);
 
   useEffect(() => {
-    if (production) return;
-    if (paused) return;
+    if (syncedMode || production || paused) return;
     const timer = window.setInterval(() => {
       setTelemetry((previous) => {
         const wave = Math.sin(Date.now() / 7600) * scene.baseKpm * 0.12;
@@ -253,10 +298,10 @@ export function FocusView({
       });
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [paused, scene.baseCpm, scene.baseKpm]);
+  }, [paused, production, scene.baseCpm, scene.baseKpm, syncedMode]);
 
   useEffect(() => {
-    if (production || !config.posture || paused) return;
+    if (syncedMode || production || !config.posture || paused) return;
     const show = window.setTimeout(() => {
       setPostureAlert(true);
       setPostureWatch(true);
@@ -269,26 +314,33 @@ export function FocusView({
       window.clearTimeout(show);
       window.clearTimeout(hide);
     };
-  }, [config.posture, paused]);
+  }, [config.posture, paused, production, syncedMode]);
 
   useEffect(() => {
-    if (production) return;
+    if (syncedMode || production) return;
     if (config.scene !== "writing" || snoozed || paused) return;
     const timer = window.setTimeout(() => setDrift(true), 36_000);
     return () => window.clearTimeout(timer);
-  }, [config.scene, paused, production, snoozed]);
+  }, [config.scene, paused, production, snoozed, syncedMode]);
 
   useEffect(() => {
-    if (!production || config.scene !== "writing" || snoozed || paused || drift) {
+    if (
+      syncedMode ||
+      !production ||
+      config.scene !== "writing" ||
+      snoozed ||
+      paused ||
+      drift
+    ) {
       return;
     }
     const timer = window.setInterval(() => {
       if (snoozed || paused || drift) return;
-      const elapsed = elapsedRef.current;
-      if (elapsed < 300) return;
+      const curElapsed = elapsedRef.current;
+      if (curElapsed < 300) return;
       const samples = kpmSamplesRef.current;
       const baselineSamples = samples.filter((sample) => sample.t <= 300);
-      const recent = samples.filter((sample) => sample.t >= elapsed - 180);
+      const recent = samples.filter((sample) => sample.t >= curElapsed - 180);
       if (baselineSamples.length < 30 || recent.length < 60) return;
       const mean = (values: number[]) =>
         values.reduce((sum, value) => sum + value, 0) / values.length;
@@ -300,9 +352,13 @@ export function FocusView({
       }
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [config.scene, drift, paused, production, snoozed]);
+  }, [config.scene, drift, paused, production, snoozed, syncedMode]);
 
   const toggleGhost = useCallback(() => {
+    if (syncedMode) {
+      void window.luminaDesktop?.setGhost?.(!ghost);
+      return;
+    }
     const now = Date.now();
     if (now - lastGhostToggleRef.current < 260) return;
     lastGhostToggleRef.current = now;
@@ -313,10 +369,10 @@ export function FocusView({
         ? "鼠标穿透已开启 · 按 ⌥ ⇧ G 关闭"
         : "鼠标穿透已关闭，胶囊恢复可交互",
     );
-  }, [ghost, onToast]);
+  }, [ghost, onToast, syncedMode]);
 
   useEffect(() => {
-    if (!compact) return;
+    if (!compact || syncedMode) return;
     const api = window.luminaDesktop;
     if (!api) return;
     if (ghost) {
@@ -324,14 +380,8 @@ export function FocusView({
       return () => api.setClickThrough(false);
     }
 
-    // Tauri's ignore-cursor-events does not forward pointer moves, so the
-    // hit-test loop below cannot re-enable input. Keep the compact window
-    // interactive and expose full click-through through Alt+Shift+G.
     if (api.supportsAutoClickThrough === false) return;
 
-    // The compact window is larger than the visible capsule so alerts can
-    // expand into it. Forward mouse moves, and only capture clicks when the
-    // pointer is actually over a visible control.
     let inside = false;
     const onMove = (event: MouseEvent) => {
       const target = event.target as HTMLElement | null;
@@ -351,25 +401,33 @@ export function FocusView({
       window.removeEventListener("mousemove", onMove, true);
       api.setClickThrough(false);
     };
-  }, [compact, ghost]);
+  }, [compact, ghost, syncedMode]);
 
   useEffect(() => {
-    if (!compact) return;
+    if (!compact || syncedMode) return;
     window.luminaDesktop?.onGhostToggle(toggleGhost);
     return () => window.luminaDesktop?.offGhostToggle();
-  }, [compact, toggleGhost]);
+  }, [compact, syncedMode, toggleGhost]);
 
   useEffect(() => {
-    if (!compact) return;
+    if (!compact || syncedMode) return;
     window.luminaDesktop?.setCompactExpanded(
       panelOpen || postureAlert || (drift && !ghost),
     );
     return () => window.luminaDesktop?.setCompactExpanded(false);
-  }, [compact, drift, ghost, panelOpen, postureAlert]);
+  }, [compact, drift, ghost, panelOpen, postureAlert, syncedMode]);
+
+  const togglePauseAction = useCallback(() => {
+    if (syncedMode) {
+      void window.luminaDesktop?.togglePause?.();
+    } else {
+      setPaused((previous) => !previous);
+    }
+  }, [syncedMode]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.altKey && event.shiftKey && event.code === "KeyG") {
+      if (!syncedMode && event.altKey && event.shiftKey && event.code === "KeyG") {
         event.preventDefault();
         toggleGhost();
       }
@@ -377,18 +435,22 @@ export function FocusView({
         const target = event.target as HTMLElement | null;
         if (target?.tagName === "INPUT" || target?.tagName === "TEXTAREA") return;
         event.preventDefault();
-        setPaused((previous) => !previous);
+        togglePauseAction();
       }
       if (event.code === "Escape" && ghost) {
-        setGhost(false);
-        onToast("鼠标穿透已关闭");
+        if (syncedMode) void window.luminaDesktop?.setGhost?.(false);
+        else {
+          setGhost(false);
+          onToast("鼠标穿透已关闭");
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [ghost, onToast, toggleGhost]);
+  }, [ghost, onToast, syncedMode, toggleGhost, togglePauseAction]);
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
     if ((event.target as HTMLElement).closest("button")) return;
     const element = capsuleRef.current;
     if (!element) return;
@@ -399,15 +461,22 @@ export function FocusView({
       element.setPointerCapture(event.pointerId);
       return;
     }
-    const rect = element.getBoundingClientRect();
+    const wrap = wrapRef.current;
+    const container = viewRef.current;
+    if (!wrap || !container) return;
+    const wrapRect = wrap.getBoundingClientRect();
+    const viewRect = container.getBoundingClientRect();
     dragRef.current = {
-      dx: event.clientX - rect.left,
-      dy: event.clientY - rect.top,
-      width: rect.width,
-      height: rect.height,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      originX: wrapRect.left - viewRect.left,
+      originY: wrapRect.top - viewRect.top,
+      width: wrapRect.width,
+      height: wrapRect.height,
+      maxX: Math.max(12, viewRect.width - wrapRect.width - 12),
+      maxY: Math.max(66, viewRect.height - wrapRect.height - 12),
       moved: false,
     };
-    setCapsulePos({ x: rect.left, y: rect.top });
     setDragging(true);
     element.setPointerCapture(event.pointerId);
   };
@@ -419,73 +488,80 @@ export function FocusView({
     }
     const drag = dragRef.current;
     if (!drag) return;
-    const nextX = clamp(
-      event.clientX - drag.dx,
-      8,
-      window.innerWidth - drag.width - 8,
-    );
-    const nextY = clamp(
-      event.clientY - drag.dy,
-      8,
-      window.innerHeight - drag.height - 8,
-    );
-    if (
-      Math.abs(nextX - (capsulePos?.x ?? nextX)) > 2 ||
-      Math.abs(nextY - (capsulePos?.y ?? nextY)) > 2
-    ) {
-      drag.moved = true;
+    const deltaX = event.clientX - drag.startClientX;
+    const deltaY = event.clientY - drag.startClientY;
+    if (!drag.moved && Math.abs(deltaX) < 4 && Math.abs(deltaY) < 4) {
+      return;
     }
+    drag.moved = true;
+    const nextX = clamp(drag.originX + deltaX, 12, drag.maxX);
+    const nextY = clamp(drag.originY + deltaY, 66, drag.maxY);
     setCapsulePos({ x: nextX, y: nextY });
   };
 
   const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const element = capsuleRef.current;
+    if (element?.hasPointerCapture(event.pointerId)) {
+      element.releasePointerCapture(event.pointerId);
+    }
     if (compact) {
       window.luminaDesktop?.dragEnd();
       setDragging(false);
-      capsuleRef.current?.releasePointerCapture(event.pointerId);
       return;
     }
     const drag = dragRef.current;
     setDragging(false);
     dragRef.current = null;
-    if (!drag?.moved || !capsulePos) return;
-    if (!autoSnap) return;
+    if (!drag?.moved || !autoSnap) return;
+    const container = viewRef.current;
+    const viewWidth = container?.clientWidth ?? window.innerWidth;
+    const viewHeight = container?.clientHeight ?? window.innerHeight;
     const edge = 36;
-    let { x, y } = capsulePos;
-    if (x < edge) x = 8;
-    if (x + drag.width > window.innerWidth - edge) x = window.innerWidth - drag.width - 8;
-    if (y < edge) y = 8;
-    if (y + drag.height > window.innerHeight - edge)
-      y = window.innerHeight - drag.height - 8;
-    setCapsulePos({ x, y });
-    if (x === 8 || y === 8 || x === window.innerWidth - drag.width - 8) {
-      onToast("已贴边吸附 · 鼠标滑过可展开");
-    }
-    capsuleRef.current?.releasePointerCapture(event.pointerId);
+    setCapsulePos((prev) => {
+      if (!prev) return prev;
+      let { x, y } = prev;
+      let snapped = false;
+      if (x < edge) {
+        x = 12;
+        snapped = true;
+      } else if (x + drag.width > viewWidth - edge) {
+        x = Math.max(12, viewWidth - drag.width - 12);
+        snapped = true;
+      }
+      if (y < 66 + 18) {
+        y = 66;
+        snapped = true;
+      } else if (y + drag.height > viewHeight - edge) {
+        y = Math.max(66, viewHeight - drag.height - 12);
+        snapped = true;
+      }
+      if (snapped) {
+        onToast("已贴边吸附 · 鼠标滑过可展开");
+      }
+      return { x, y };
+    });
   };
 
-  const remaining = config.countUp
-    ? elapsed
-    : Math.max(0, durationSec - elapsed);
+  const countUp = externalState ? externalState.countUp : config.countUp;
+  const remaining = countUp ? elapsed : Math.max(0, durationSec - elapsed);
   const display = formatClock(remaining);
-  const progress = config.countUp
+  const progress = countUp
     ? (elapsed % 900) / 900
     : clamp(elapsed / Math.max(1, durationSec), 0, 1);
   const now = new Date();
   const clock = `${String(now.getHours()).padStart(2, "0")}:${String(
     now.getMinutes(),
   ).padStart(2, "0")}`;
-  const netInput = Math.max(
-    0,
-    Math.round(live.typingKeys / 2.5) - live.deleteCount,
-  );
+  const netInput = externalState
+    ? externalState.netInput
+    : Math.max(0, Math.round(live.typingKeys / 2.5) - live.deleteCount);
   const sessionStart = new Date(Date.now() - elapsed * 1000);
   const startClock = `${String(sessionStart.getHours()).padStart(2, "0")}:${String(
     sessionStart.getMinutes(),
   ).padStart(2, "0")}`;
 
   return (
-    <div className={`focus-view ${ghost ? "is-ghost" : ""}`}>
+    <div ref={viewRef} className={`focus-view ${ghost ? "is-ghost" : ""}`}>
       <FocusScene />
       <div className="focus-dim" />
 
@@ -512,6 +588,17 @@ export function FocusView({
         </div>
         <div className="focus-chrome__right">
           <span className="chrome-clock">{clock}</span>
+          {onCollapse && (
+            <button
+              type="button"
+              className="chrome-btn"
+              onClick={onCollapse}
+              title="收起完整界面，回到桌面小组件"
+            >
+              <Icon name="chevron-down" size={14} />
+              收起桌面
+            </button>
+          )}
           <button
             type="button"
             className={`chrome-btn ${ghost ? "is-active" : ""}`}
@@ -519,7 +606,7 @@ export function FocusView({
           >
             <Icon name="eye" size={14} />
             {ghost ? "穿透中" : "鼠标穿透"}
-            <kbd>⌥⇧G</kbd>
+            <kbd>Alt+Shift+G</kbd>
           </button>
           <button
             type="button"
@@ -534,6 +621,7 @@ export function FocusView({
       </div>
 
       <div
+        ref={wrapRef}
         className={`capsule-wrap ${ghost ? "is-ghost" : ""} ${
           dragging ? "is-dragging" : ""
         }`}
@@ -550,7 +638,7 @@ export function FocusView({
               {scene.name} · 本地记录中
             </span>
             <span>
-              {ghost ? "穿透中 · ⌥⇧G 关闭" : paused ? "已暂停" : "拖动可贴边"}
+              {ghost ? "穿透中 · Alt+Shift+G 关闭" : paused ? "已暂停" : "拖动可贴边"}
             </span>
           </div>
         <div
@@ -563,7 +651,7 @@ export function FocusView({
         >
           <div className="cap-timer">
             <TimerRing
-              size={64}
+              size={58}
               stroke={2.6}
               progress={progress}
               className="timer-ring--mini"
@@ -572,7 +660,7 @@ export function FocusView({
             </TimerRing>
             <div className="cap-time">
               <strong>{display}</strong>
-              <span>{paused ? "已暂停" : config.countUp ? "正计时" : "剩余"}</span>
+              <span>{paused ? "已暂停" : countUp ? "正计时" : "剩余"}</span>
             </div>
           </div>
           <i className="cap-divider" />
@@ -604,7 +692,7 @@ export function FocusView({
           <div className="cap-actions">
             <button
               type="button"
-              onClick={() => setPaused((previous) => !previous)}
+              onClick={togglePauseAction}
               title={paused ? "继续专注" : "暂停"}
               aria-label={paused ? "继续专注" : "暂停"}
             >
@@ -656,7 +744,7 @@ export function FocusView({
 
             <div className="capsule-panel__progress">
               <div>
-                <span>{config.countUp ? "正计时" : "本轮进度"}</span>
+                <span>{countUp ? "正计时" : "本轮进度"}</span>
                 <b>{Math.round(progress * 100)}%</b>
               </div>
               <span className="capsule-panel__bar">
@@ -718,8 +806,12 @@ export function FocusView({
                 type="button"
                 className="drift-btn drift-btn--quiet"
                 onClick={() => {
-                  setDrift(false);
-                  setSnoozed(true);
+                  if (syncedMode) {
+                    void window.luminaDesktop?.snoozeDrift?.(15);
+                  } else {
+                    setDrift(false);
+                    setSnoozed(true);
+                  }
                   onToast("已开启 15 分钟免扰 · 继续沉浸");
                 }}
               >
@@ -729,8 +821,12 @@ export function FocusView({
                 type="button"
                 className="drift-btn"
                 onClick={() => {
-                  setDrift(false);
-                  setSnoozed(true);
+                  if (syncedMode) {
+                    void window.luminaDesktop?.snoozeDrift?.(0);
+                  } else {
+                    setDrift(false);
+                    setSnoozed(true);
+                  }
                   onToast("已重新聚焦 · 本轮不再提醒");
                 }}
               >

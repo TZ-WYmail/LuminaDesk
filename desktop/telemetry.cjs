@@ -150,7 +150,7 @@ class Telemetry {
   }
 
   minuteIndex() {
-    return Math.floor((Date.now() - this.startTime) / 60_000);
+    return Math.floor(this.elapsedSec() / 60);
   }
 
   bumpMinute(map) {
@@ -259,6 +259,9 @@ class Telemetry {
 
   buildSummary() {
     const snapshot = this.snapshot();
+    const effectiveMinutes = Math.max(60, snapshot.elapsedSec) / 60;
+    const avgKpm = Math.round(this.keys / effectiveMinutes);
+    const avgCpm = Math.round((this.clicks + this.wheels * 0.5) / effectiveMinutes);
     const charEstimate = Math.round(this.typing / 2.5);
     const netInput = Math.max(0, charEstimate - this.deletes);
     const deleteRate =
@@ -267,6 +270,8 @@ class Telemetry {
       ...snapshot,
       active: false,
       paused: false,
+      kpm: avgKpm,
+      cpm: avgCpm,
       minutes: Math.max(1, Math.round(snapshot.elapsedSec / 60)),
       charEstimate,
       netInput,

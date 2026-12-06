@@ -9,7 +9,7 @@ import type {
   ViewState,
 } from "./types";
 import {
-  ACCENTS,
+  applyThemeVars,
   buildYear,
   createLiveRecap,
   createSampleRecap,
@@ -19,6 +19,8 @@ import {
   dateKey,
   formatDateCN,
   mergeSessions,
+  readStoredSettings,
+  SETTINGS_STORAGE_KEY,
 } from "./lib/data";
 import { Dashboard } from "./components/Dashboard";
 import { FocusView } from "./components/FocusView";
@@ -30,7 +32,6 @@ import { QAReview } from "./components/QAReview";
 import { RecoveryPrompt } from "./components/RecoveryPrompt";
 import { Icon } from "./components/icons";
 
-const SETTINGS_KEY = "luminadesk.settings";
 const CONFIG_KEY = "luminadesk.config";
 const SESSIONS_KEY = "luminadesk.sessions";
 
@@ -74,17 +75,39 @@ function readSessions(): Session[] {
   }
 }
 
+function recapFromFinished(payload: FinishedSessionPayload): RecapData {
+  return createLiveRecap(
+    payload.elapsedSec,
+    payload.plannedSec,
+    payload.scene,
+    new Date(),
+    {
+      netInput: payload.netInput,
+      deleteRate: payload.deleteRate,
+      kpm: payload.kpm,
+      cpm: payload.cpm,
+      curve: payload.curve,
+    },
+  );
+}
+
 export default function App() {
   const desktopShell = Boolean(window.luminaDesktop?.isDesktop);
-  const [settings, setSettings] = useState<Settings>(() =>
-    readObject(SETTINGS_KEY, DEFAULT_SETTINGS),
-  );
+  const desktopWidget = Boolean(window.luminaDesktop?.supportsDesktopWidget);
+  const [settings, setSettings] = useState<Settings>(() => readStoredSettings());
   const [config, setConfig] = useState<FocusConfig>(() =>
     readObject(CONFIG_KEY, DEFAULT_CONFIG),
   );
-  const [baseDays] = useState(() => buildYear(new Date(), !productionMode));
+  const [todayStamp, setTodayStamp] = useState(() => dateKey(new Date()));
+  const baseDays = useMemo(
+    () => buildYear(new Date(), !productionMode),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [todayStamp],
+  );
   const [added, setAdded] = useState<Session[]>(readSessions);
   const [remoteSessions, setRemoteSessions] = useState<Session[]>([]);
+  const [desktopState, setDesktopState] = useState<DesktopState | null>(null);
+  const [adaptiveTheme, setAdaptiveTheme] = useState<AdaptiveTheme | null>(null);
   const [recovery, setRecovery] = useState<RecoveryRecord | null>(null);
   const [view, setView] = useState<ViewState>(initialView);
   const [recap, setRecap] = useState<RecapData | null>(() =>
@@ -94,6 +117,7 @@ export default function App() {
   const [qaOpen, setQaOpen] = useState(params.has("qa"));
   const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
+  const latestRecapRef = useRef<RecapData | null>(null);
 
   const localSessions = productionMode ? remoteSessions : added;
   const days = useMemo(
@@ -101,43 +125,7 @@ export default function App() {
     [baseDays, localSessions],
   );
   const isCompact =
-    desktopShell && view === "focus" && settings.compactFocus;
-
-  useEffect(() => {
-    if (!productionMode) return;
-    let alive = true;
-    window.luminaDesktop
-      ?.listSessions()
-      .then((rows) => {
-        if (!alive) return;
-        const sessions = (rows as unknown as Session[]).filter(
-          (row) => row?.dateKey && row?.start && Number.isFinite(row.minutes),
-        );
-        setRemoteSessions(sessions);
-      })
-      .catch(() => {
-        /* keep an empty history if the local database is unavailable */
-      });
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!productionMode) return;
-    let alive = true;
-    window.luminaDesktop
-      ?.getRecovery()
-      .then((data) => {
-        if (alive && data) setRecovery(data);
-      })
-      .catch(() => {
-        /* no recovery available */
-      });
-    return () => {
-      alive = false;
-    };
-  }, []);
+    desktopShell && !desktopWidget && view === "focus" && settings.compactFocus;
 
   const showToast = useCallback((message: string) => {
     setToast({ id: Date.now(), message });
@@ -145,29 +133,162 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 3000);
   }, []);
 
+  const refreshRemoteSessions = useCallback(async () => {
+    if (!productionMode) return;
+    try {
+      const rows = await window.luminaDesktop?.listSessions();
+      if (!rows) return;
+      const sessions = (rows as unknown as Session[]).filter(
+        (row) => row?.dateKey && row?.start && Number.isFinite(row.minutes),
+      );
+      setRemoteSessions(sessions);
+    } catch {
+      /* keep an empty history if the local database is unavailable */
+    }
+  }, []);
+
+  const refreshRecovery = useCallback(async () => {
+    if (!productionMode) return;
+    try {
+      const data = await window.luminaDesktop?.getRecovery();
+      setRecovery(data ?? null);
+    } catch {
+      /* no recovery available */
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const next = dateKey(new Date());
+      setTodayStamp((prev) => (prev === next ? prev : next));
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!productionMode) return;
+    void refreshRemoteSessions();
+    void refreshRecovery();
+  }, [refreshRecovery, refreshRemoteSessions]);
+
+  useEffect(() => {
+    if (!desktopWidget) return;
+    const api = window.luminaDesktop;
+    if (!api) return;
+    let alive = true;
+
+    const applyDesktopState = (next: DesktopState) => {
+      if (!alive) return;
+      setDesktopState(next);
+      setConfig((prev) => ({
+        ...prev,
+        durationMin: next.durationMin,
+        breakMin: next.breakMin,
+        scene: next.scene,
+        countUp: next.countUp,
+      }));
+      if (next.mode === "focusing") {
+        setView("focus");
+      } else if (next.mode === "resting") {
+        setView("rest");
+      } else {
+        setView((prev) => (prev === "focus" || prev === "rest" ? "dashboard" : prev));
+      }
+      if (next.latestFinished) {
+        latestRecapRef.current = recapFromFinished(next.latestFinished);
+      }
+    };
+
+    api
+      .getDesktopState?.()
+      .then((next) => {
+        if (next) applyDesktopState(next);
+      })
+      .catch(() => undefined);
+
+    const unsubState = api.onFocusState?.(applyDesktopState);
+    const unsubFinished = api.onFocusFinished?.((payload) => {
+      if (!alive) return;
+      const built = recapFromFinished(payload);
+      latestRecapRef.current = built;
+      setRecap(built);
+      void refreshRemoteSessions();
+      setView((current) => (current === "focus" ? "recap" : current));
+    });
+    const unsubRest = api.onRestFinished?.(() => {
+      if (!alive) return;
+      setView("dashboard");
+      setRecap(null);
+      showToast("休息结束 · 准备好再开始下一轮");
+    });
+    const unsubSessions = api.onSessionsUpdated?.(() => {
+      if (alive) void refreshRemoteSessions();
+    });
+    const unsubRecovery = api.onRecoveryUpdated?.(() => {
+      if (alive) void refreshRecovery();
+    });
+    const unsubNavigate = api.onMainNavigate?.((target) => {
+      if (!alive) return;
+      if (target === "recap" && latestRecapRef.current) {
+        setRecap(latestRecapRef.current);
+        setView("recap");
+        api.clearLatestFinished?.();
+      } else if (target === "settings") {
+        setView("dashboard");
+        setSettingsOpen(true);
+      } else {
+        setView((current) =>
+          current === "recap" && latestRecapRef.current ? "recap" : "dashboard",
+        );
+      }
+    });
+
+    return () => {
+      alive = false;
+      unsubState?.();
+      unsubFinished?.();
+      unsubRest?.();
+      unsubSessions?.();
+      unsubRecovery?.();
+      unsubNavigate?.();
+    };
+  }, [desktopWidget, refreshRecovery, refreshRemoteSessions, showToast]);
+
   useEffect(() => {
     document.documentElement.classList.toggle("compact-mode", isCompact);
     return () => document.documentElement.classList.remove("compact-mode");
   }, [isCompact]);
 
   useEffect(() => {
-    if (!desktopShell) return;
+    if (!desktopShell || desktopWidget) return;
     if (isCompact) window.luminaDesktop?.enterCompact();
     else window.luminaDesktop?.exitCompact();
-  }, [desktopShell, isCompact]);
+  }, [desktopShell, desktopWidget, isCompact]);
 
   useEffect(() => {
-    window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-    const accent = ACCENTS[settings.accent];
-    const root = document.documentElement;
-    root.style.setProperty("--glass-alpha", String(settings.glassAlpha));
-    root.style.setProperty("--radius", `${settings.radius}px`);
-    root.style.setProperty("--blur", `${settings.blur}px`);
-    root.style.setProperty("--accent", accent.hex);
-    root.style.setProperty("--accent-strong", accent.hex);
-    root.style.setProperty("--accent-rgb", accent.rgb);
-    root.style.setProperty("--accent-glow", accent.glow);
-  }, [settings]);
+    const api = window.luminaDesktop;
+    if (!api) return;
+    let alive = true;
+    api
+      .getDesktopTheme?.()
+      .then((theme) => {
+        if (alive && theme) setAdaptiveTheme(theme);
+      })
+      .catch(() => undefined);
+    const unsubTheme = api.onAdaptiveTheme?.((theme) => {
+      if (alive) setAdaptiveTheme(theme);
+    });
+    return () => {
+      alive = false;
+      unsubTheme?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    applyThemeVars(settings, adaptiveTheme);
+    window.luminaDesktop?.notifySettingsChanged?.(settings);
+  }, [adaptiveTheme, settings]);
 
   useEffect(() => {
     window.localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
@@ -193,10 +314,20 @@ export default function App() {
         event.preventDefault();
         setQaOpen((previous) => !previous);
       }
+      if (
+        desktopWidget &&
+        event.key === "Escape" &&
+        !settingsOpen &&
+        !qaOpen &&
+        !recovery &&
+        view === "dashboard"
+      ) {
+        window.luminaDesktop?.hideMain?.();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isCompact]);
+  }, [desktopShell, desktopWidget, isCompact, qaOpen, recovery, settingsOpen, view]);
 
   useEffect(
     () => () => {
@@ -208,7 +339,7 @@ export default function App() {
   const saveRecovery = useCallback(() => {
     if (!recovery) return;
     const sceneId = recovery.meta.scene as SceneId;
-    const recap = createLiveRecap(
+    const nextRecap = createLiveRecap(
       recovery.summary.elapsedSec,
       recovery.meta.plannedSec,
       sceneId,
@@ -221,19 +352,20 @@ export default function App() {
         curve: recovery.summary.curve,
       },
     );
-    const session = createSessionFromRecap(recap, sceneId);
+    const session = createSessionFromRecap(nextRecap, sceneId);
     const started = new Date(recovery.startedAt);
     session.dateKey = dateKey(started);
     session.start = `${String(started.getHours()).padStart(2, "0")}:${String(
       started.getMinutes(),
     ).padStart(2, "0")}`;
+    (session as Session & { startedAt?: number }).startedAt = recovery.startedAt;
     setRemoteSessions((previous) => [...previous, session]);
     window.luminaDesktop?.saveSession(session).catch(() => {
       showToast("恢复记录保存失败 · 请检查本地数据库");
     });
     window.luminaDesktop?.clearRecovery();
     setRecovery(null);
-    setRecap(recap);
+    setRecap(nextRecap);
     setView("recap");
     showToast("未完成记录已合并 · 已生成本轮复盘");
   }, [recovery, showToast]);
@@ -269,20 +401,60 @@ export default function App() {
     [showToast],
   );
 
+  const changeConfig = useCallback(
+    (patch: Partial<FocusConfig>) => {
+      setConfig((previous) => {
+        const next = { ...previous, ...patch };
+        if (desktopWidget) {
+          void window.luminaDesktop?.setFocusConfig?.({
+            durationMin: next.durationMin,
+            breakMin: next.breakMin,
+            scene: next.scene,
+            countUp: next.countUp,
+          });
+        }
+        return next;
+      });
+    },
+    [desktopWidget],
+  );
+
   const startFocus = useCallback(() => {
     setSettingsOpen(false);
     setRecap(null);
+    latestRecapRef.current = null;
+    if (desktopWidget) {
+      void window.luminaDesktop?.startFocus?.(
+        {
+          durationMin: config.durationMin,
+          breakMin: config.breakMin,
+          scene: config.scene,
+          countUp: config.countUp,
+        },
+        true,
+      );
+      setView("focus");
+      return;
+    }
     if (settings.compactFocus) window.luminaDesktop?.enterCompact();
     setView("focus");
-  }, [settings.compactFocus]);
+  }, [config.breakMin, config.countUp, config.durationMin, config.scene, desktopWidget, settings.compactFocus]);
 
   const cancelFocus = useCallback(() => {
+    if (desktopWidget) {
+      void window.luminaDesktop?.cancelFocus?.();
+      setView("dashboard");
+      showToast("已放弃本轮 · 没有写入学习记录");
+      return;
+    }
     window.luminaDesktop?.exitCompact();
     setView("dashboard");
     showToast("已放弃本轮 · 没有写入学习记录");
-  }, [showToast]);
+  }, [desktopWidget, showToast]);
 
   const closeRecap = useCallback(() => {
+    window.luminaDesktop?.clearLatestFinished?.();
+    latestRecapRef.current = null;
     setView("dashboard");
     setRecap(null);
     if (recap && !recap.isSample) {
@@ -291,14 +463,22 @@ export default function App() {
   }, [recap, showToast]);
 
   const startRest = useCallback(() => {
+    window.luminaDesktop?.clearLatestFinished?.();
+    latestRecapRef.current = null;
+    if (desktopWidget) {
+      void window.luminaDesktop?.startRest?.(config.breakMin);
+    }
     setView("rest");
-  }, []);
+  }, [config.breakMin, desktopWidget]);
 
   const finishRest = useCallback(() => {
+    if (desktopWidget) {
+      void window.luminaDesktop?.finishRest?.();
+    }
     setView("dashboard");
     setRecap(null);
     showToast("休息结束 · 准备好再开始下一轮");
-  }, [showToast]);
+  }, [desktopWidget, showToast]);
 
   const previewRecap = useCallback(() => {
     setSettingsOpen(false);
@@ -324,7 +504,7 @@ export default function App() {
     anchor.download = `luminadesk-backup-${dateKey(new Date())}.json`;
     anchor.click();
     URL.revokeObjectURL(url);
-    showToast("备份已导出 · 原型为明文 JSON");
+    showToast("备份已导出 · 明文 JSON");
   }, [added, config, remoteSessions, settings, showToast]);
 
   const resetSettings = useCallback(() => {
@@ -335,12 +515,8 @@ export default function App() {
   const now = new Date();
   const still = params.has("still");
 
-  return (
-    <div
-      className={`app app--${view} ${still ? "is-still" : ""} ${
-        desktopShell ? "is-desktop" : ""
-      } ${isCompact ? "is-compact" : ""}`}
-    >
+  const content = (
+    <>
       {desktopShell && (
         <DesktopTitleBar
           production={productionMode}
@@ -362,25 +538,10 @@ export default function App() {
             days={days}
             config={config}
             production={productionMode}
-            onChangeConfig={(patch) => setConfig((previous) => ({ ...previous, ...patch }))}
+            onChangeConfig={changeConfig}
             onStart={startFocus}
             onOpenSettings={() => setSettingsOpen(true)}
             onPreviewRecap={previewRecap}
-            overlay={
-              settingsOpen ? (
-                <SettingsPanel
-                  settings={settings}
-                  production={productionMode}
-                  onChange={(patch) =>
-                    setSettings((previous) => ({ ...previous, ...patch }))
-                  }
-                  onClose={() => setSettingsOpen(false)}
-                  onExport={exportBackup}
-                  onReset={resetSettings}
-                  onToast={showToast}
-                />
-              ) : null
-            }
           />
           <div className="desktop-meta desktop-meta--left">
             <span className="desktop-meta__dot" />
@@ -398,8 +559,14 @@ export default function App() {
           production={productionMode}
           compact={isCompact}
           autoSnap={settings.autoSnap}
+          externalState={desktopWidget ? desktopState : null}
           onFinish={handleFinish}
           onCancel={cancelFocus}
+          onCollapse={
+            desktopWidget && !desktopShell
+              ? () => window.luminaDesktop?.hideMain?.()
+              : undefined
+          }
           onToast={showToast}
         />
       )}
@@ -416,7 +583,46 @@ export default function App() {
       )}
 
       {view === "rest" && (
-        <RestView minutes={config.breakMin} onDone={finishRest} />
+        <RestView
+          minutes={desktopState?.breakMin ?? config.breakMin}
+          externalRemainingSec={
+            desktopWidget && desktopState?.mode === "resting"
+              ? Math.max(0, desktopState.restTotalSec - desktopState.restElapsedSec)
+              : undefined
+          }
+          externalTotalSec={
+            desktopWidget && desktopState?.mode === "resting"
+              ? desktopState.restTotalSec
+              : undefined
+          }
+          onDone={finishRest}
+        />
+      )}
+
+      {settingsOpen && (
+        <SettingsPanel
+          settings={settings}
+          adaptiveTheme={adaptiveTheme}
+          production={productionMode}
+          onChange={(patch) =>
+            setSettings((previous) => ({ ...previous, ...patch }))
+          }
+          onRefreshTheme={async () => {
+            const next = await window.luminaDesktop?.refreshDesktopTheme?.();
+            if (next) {
+              setAdaptiveTheme(next);
+              showToast(
+                `已重新采样桌面 · ${
+                  next.tone === "light" ? "浅色磨砂" : "深色琉璃"
+                }`,
+              );
+            }
+          }}
+          onClose={() => setSettingsOpen(false)}
+          onExport={exportBackup}
+          onReset={resetSettings}
+          onToast={showToast}
+        />
       )}
 
       {productionMode && recovery && (
@@ -439,6 +645,18 @@ export default function App() {
           {toast.message}
         </div>
       )}
+    </>
+  );
+
+  return (
+    <div
+      className={`app app--${view} ${still ? "is-still" : ""} ${
+        desktopShell ? "is-desktop" : ""
+      } ${desktopWidget ? "is-desktop-widget-host" : ""} ${
+        isCompact ? "is-compact" : ""
+      }`}
+    >
+      {desktopShell ? <div className="desktop-frame">{content}</div> : content}
     </div>
   );
 }

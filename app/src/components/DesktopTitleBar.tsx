@@ -15,6 +15,8 @@ export function DesktopTitleBar({
   const [dragging, setDragging] = useState(false);
   if (!api) return null;
 
+  const supportsWidget = Boolean(api.supportsDesktopWidget);
+
   const onPointerDown = (event: ReactPointerEvent<HTMLElement>) => {
     if (event.button !== 0) return;
     if ((event.target as HTMLElement).closest("button")) return;
@@ -67,6 +69,17 @@ export function DesktopTitleBar({
             QA 审核
           </button>
         )}
+        {supportsWidget && (
+          <button
+            type="button"
+            className="titlebar-collapse"
+            title="收起完整界面，保留桌面小组件 (Esc)"
+            onClick={() => api.hideMain?.()}
+          >
+            <Icon name="chevron-down" size={13} />
+            收起桌面
+          </button>
+        )}
         <button
           type="button"
           className={`titlebar-btn ${pinned ? "is-active" : ""}`}
@@ -79,7 +92,7 @@ export function DesktopTitleBar({
         <button
           type="button"
           className="titlebar-btn"
-          title="最小化"
+          title={supportsWidget ? "收起至桌面小组件" : "最小化"}
           onClick={() => api.minimize()}
         >
           <Icon name="minus" size={13} />
@@ -95,7 +108,7 @@ export function DesktopTitleBar({
         <button
           type="button"
           className="titlebar-btn titlebar-btn--close"
-          title="关闭"
+          title={supportsWidget ? "退出程序（彻底关闭）" : "关闭"}
           onClick={() => api.close()}
         >
           <Icon name="close" size={13} />

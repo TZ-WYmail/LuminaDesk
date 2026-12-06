@@ -4,36 +4,45 @@ import { Icon } from "./icons";
 
 export function RestView({
   minutes,
+  externalRemainingSec,
+  externalTotalSec,
   onDone,
 }: {
   minutes: number;
+  externalRemainingSec?: number;
+  externalTotalSec?: number;
   onDone: () => void;
 }) {
-  const total = minutes * 60;
+  const synced = externalRemainingSec != null;
+  const total = synced ? Math.max(1, externalTotalSec ?? minutes * 60) : minutes * 60;
   const [elapsed, setElapsed] = useState(0);
   const doneRef = useRef(false);
-  const elapsedRef = useRef(0);
 
   useEffect(() => {
+    if (synced) return;
     const timer = window.setInterval(() => {
-      setElapsed((previous) => {
-        const next = Math.min(total, previous + 1);
-        elapsedRef.current = next;
-        return next;
-      });
+      setElapsed((previous) => Math.min(total, previous + 1));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [total]);
+  }, [synced, total]);
 
   useEffect(() => {
-    if (elapsed >= total && !doneRef.current) {
+    if (!synced && elapsed >= total && !doneRef.current) {
       doneRef.current = true;
       onDone();
     }
-  }, [elapsed, onDone, total]);
+  }, [elapsed, onDone, synced, total]);
 
-  const remaining = Math.max(0, total - elapsed);
-  const progress = total > 0 ? elapsed / total : 0;
+  const remaining = synced
+    ? Math.max(0, externalRemainingSec)
+    : Math.max(0, total - elapsed);
+  const progress = synced
+    ? total > 0
+      ? (total - remaining) / total
+      : 0
+    : total > 0
+      ? elapsed / total
+      : 0;
 
   return (
     <div className="rest-stage">
@@ -44,8 +53,8 @@ export function RestView({
           <i
             key={index}
             style={{
-              left: `${(index * 53) % 96 + 2}%`,
-              top: `${(index * 29) % 88 + 4}%`,
+              left: `${((index * 53) % 96) + 2}%`,
+              top: `${((index * 29) % 88) + 4}%`,
               animationDelay: `${index * 0.42}s`,
             }}
           />

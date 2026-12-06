@@ -102,8 +102,8 @@ function loadWindowState() {
       bounds: {
         x: Math.round(bounds.x),
         y: Math.round(bounds.y),
-        width: Math.max(1000, Math.round(bounds.width)),
-        height: Math.max(700, Math.round(bounds.height)),
+        width: Math.max(900, Math.round(bounds.width)),
+        height: Math.max(620, Math.round(bounds.height)),
       },
       maximized: Boolean(parsed.maximized),
     };
@@ -174,8 +174,8 @@ function createTray() {
 function createWindow() {
   const saved = loadWindowState();
   const area = screen.getPrimaryDisplay().workArea;
-  const width = saved?.bounds.width ?? 1500;
-  const height = saved?.bounds.height ?? 900;
+  const width = saved?.bounds.width ?? 1240;
+  const height = saved?.bounds.height ?? 800;
   const x = saved?.bounds.x ?? Math.round(area.x + area.width - width - 24);
   const y = saved?.bounds.y ?? Math.round(area.y + 24);
 
@@ -184,8 +184,8 @@ function createWindow() {
     y,
     width,
     height,
-    minWidth: 1000,
-    minHeight: 700,
+    minWidth: 900,
+    minHeight: 620,
     show: false,
     frame: false,
     transparent: true,

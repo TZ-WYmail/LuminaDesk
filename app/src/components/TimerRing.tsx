@@ -38,7 +38,7 @@ export function TimerRing({
           cy={size / 2}
           r={radius}
           fill="none"
-          stroke="rgba(255,255,255,0.10)"
+          stroke="var(--ring-track, rgba(255,255,255,0.14))"
           strokeWidth={stroke}
         />
         <circle
@@ -59,7 +59,7 @@ export function TimerRing({
           cy={size / 2}
           r={radius - stroke - 3}
           fill="none"
-          stroke="rgba(255,255,255,0.035)"
+          stroke="var(--ring-inner, rgba(255,255,255,0.06))"
           strokeWidth={1}
           strokeDasharray="1 5"
         />

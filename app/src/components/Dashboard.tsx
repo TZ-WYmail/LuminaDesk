@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState } from "react";
 import type { DayRecord, FocusConfig, SceneId } from "../types";
 import {
   formatClock,
@@ -39,7 +39,6 @@ export function Dashboard({
   onStart,
   onOpenSettings,
   onPreviewRecap,
-  overlay,
 }: {
   days: DayRecord[];
   config: FocusConfig;
@@ -48,7 +47,6 @@ export function Dashboard({
   onStart: () => void;
   onOpenSettings: () => void;
   onPreviewRecap: () => void;
-  overlay?: ReactNode;
 }) {
   const [heatTab, setHeatTab] = useState<"study" | "input">("study");
   const [selectedDay, setSelectedDay] = useState<DayRecord | null>(null);
@@ -535,8 +533,6 @@ export function Dashboard({
           onClose={() => setSelectedDay(null)}
         />
       )}
-
-      {overlay}
     </div>
   );
 }
