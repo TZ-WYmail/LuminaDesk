@@ -337,7 +337,7 @@ export function FocusView({
       const target = event.target as HTMLElement | null;
       const over = Boolean(
         target?.closest(
-          ".capsule, .capsule-label, .capsule-toast, .drift-bubble",
+          ".capsule-shell, .capsule, .capsule-label, .capsule-panel, .capsule-toast, .drift-bubble",
         ),
       );
       if (over !== inside) {
@@ -543,16 +543,16 @@ export function FocusView({
             : undefined
         }
       >
-        <div className="capsule-label">
-          <span>
-            <i className="rec-dot" />
-            {scene.name} · 本地记录中
-          </span>
-          <span>
-            {ghost ? "穿透中 · ⌥⇧G 关闭" : paused ? "已暂停" : "拖动可贴边"}
-          </span>
-        </div>
-
+        <div className={`capsule-shell ${panelOpen ? "is-expanded" : ""}`}>
+          <div className="capsule-label">
+            <span>
+              <i className="rec-dot" />
+              {scene.name} · 本地记录中
+            </span>
+            <span>
+              {ghost ? "穿透中 · ⌥⇧G 关闭" : paused ? "已暂停" : "拖动可贴边"}
+            </span>
+          </div>
         <div
           ref={capsuleRef}
           className={`capsule ${paused ? "is-paused" : ""}`}
@@ -688,6 +688,7 @@ export function FocusView({
             </footer>
           </section>
         )}
+        </div>
 
         {postureAlert && (
           <div className="capsule-toast capsule-toast--posture" role="status">
