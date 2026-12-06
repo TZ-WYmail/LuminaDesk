@@ -1,4 +1,7 @@
 copyright: Copyright © 2026 LuminaDesk
+files:
+  - "*.cjs"
+  - assets/**/*
 asar: true
 asarUnpack:
   - "**/*.node"
