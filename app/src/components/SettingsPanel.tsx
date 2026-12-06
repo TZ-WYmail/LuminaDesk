@@ -143,7 +143,7 @@ export function SettingsPanel({
             <div className="settings-toggle-row">
               <div>
                 <b>专注时收起为悬浮胶囊</b>
-                <span>窗口缩至 560×260 并置顶，可拖拽</span>
+                <span>窗口缩至 520×240 并置顶，可拖拽</span>
               </div>
               <Toggle
                 checked={settings.compactFocus}

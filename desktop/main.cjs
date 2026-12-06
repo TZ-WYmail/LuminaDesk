@@ -33,9 +33,9 @@ let compactState = null;
 let isCompact = false;
 let saveStateTimer = null;
 
-const COMPACT_WIDTH = 560;
-const COMPACT_HEIGHT = 260;
-const COMPACT_EXPANDED_HEIGHT = 700;
+const COMPACT_WIDTH = 520;
+const COMPACT_HEIGHT = 240;
+const COMPACT_EXPANDED_HEIGHT = 560;
 
 function windowStatePath() {
   return path.join(app.getPath("userData"), "window-state.json");
@@ -174,8 +174,8 @@ function createTray() {
 function createWindow() {
   const saved = loadWindowState();
   const area = screen.getPrimaryDisplay().workArea;
-  const width = saved?.bounds.width ?? 1680;
-  const height = saved?.bounds.height ?? 1150;
+  const width = saved?.bounds.width ?? 1500;
+  const height = saved?.bounds.height ?? 950;
   const x = saved?.bounds.x ?? Math.round(area.x + (area.width - width) / 2);
   const y = saved?.bounds.y ?? Math.round(area.y + (area.height - height) / 2);
 

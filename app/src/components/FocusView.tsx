@@ -563,8 +563,8 @@ export function FocusView({
         >
           <div className="cap-timer">
             <TimerRing
-              size={72}
-              stroke={3}
+              size={64}
+              stroke={2.6}
               progress={progress}
               className="timer-ring--mini"
             >
