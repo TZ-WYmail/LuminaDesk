@@ -1,5 +1,5 @@
 import { appVersion } from "../lib/buildInfo";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import type { AccentId, Settings } from "../types";
 import { ACCENTS } from "../lib/data";
 import { Icon } from "./icons";
@@ -11,6 +11,7 @@ export function SettingsPanel({
   production,
   onChange,
   onRefreshTheme,
+  onOpenSync,
   onClose,
   onExport,
   onReset,
@@ -21,11 +22,49 @@ export function SettingsPanel({
   production: boolean;
   onChange: (patch: Partial<Settings>) => void;
   onRefreshTheme?: () => void;
+  onOpenSync?: () => void;
   onClose: () => void;
   onExport: () => void;
   onReset: () => void;
   onToast: (message: string) => void;
 }) {
+  const [tlConfig, setTlConfig] = useState<TimelapseConfig>({
+    enabled: settings.timelapse,
+    intervalSec: 30,
+    blacklist: ["1Password", "Bitwarden", "KeePass", "密码", "银行"],
+    maxStorageMb: 2048,
+  });
+  const [tlStatus, setTlStatus] = useState<TimelapseStatus | null>(null);
+
+  useEffect(() => {
+    const api = window.luminaDesktop;
+    if (!api?.getTimelapseConfig) return;
+    let alive = true;
+    api
+      .getTimelapseConfig()
+      .then((cfg) => {
+        if (alive && cfg) setTlConfig(cfg);
+      })
+      .catch(() => undefined);
+    api
+      .getTimelapseStatus?.()
+      .then((st) => {
+        if (alive && st) setTlStatus(st);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const updateTimelapse = (patch: Partial<TimelapseConfig>) => {
+    const next = { ...tlConfig, ...patch };
+    setTlConfig(next);
+    if (patch.enabled !== undefined) {
+      onChange({ timelapse: patch.enabled });
+    }
+    void window.luminaDesktop?.setTimelapseConfig?.(next);
+  };
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -228,6 +267,75 @@ export function SettingsPanel({
                 </button>
               </div>
             )}
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-section__title">
+              <span>延时摄影与云端同步</span>
+              <small>V1.5</small>
+            </div>
+            <div className="settings-toggle-row">
+              <div>
+                <b>专注桌面延时摄影</b>
+                <span>
+                  定时捕捉桌面并本地合成 24fps MP4 ·{" "}
+                  {tlStatus
+                    ? `已存 ${tlStatus.clipCount} 段 (${(
+                        tlStatus.storageBytes /
+                        (1024 * 1024)
+                      ).toFixed(1)} MB)`
+                    : "成片后自动删帧"}
+                </span>
+              </div>
+              <Toggle
+                checked={tlConfig.enabled}
+                onChange={(enabled) => updateTimelapse({ enabled })}
+                label="专注桌面延时摄影"
+              />
+            </div>
+            <div className="settings-toggle-row">
+              <div>
+                <b>捕捉采样间隔</b>
+                <span>间隔越短画面越连贯，推荐 30 秒 / 帧</span>
+              </div>
+              <div className="seg-tabs">
+                {[15, 30, 60].map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    className={tlConfig.intervalSec === sec ? "is-active" : ""}
+                    onClick={() => updateTimelapse({ intervalSec: sec })}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="settings-actions">
+              {onOpenSync && (
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => {
+                    onClose();
+                    onOpenSync();
+                  }}
+                >
+                  <Icon name="cloud" size={14} />
+                  配置 Dropbox 同步（不含视频）
+                </button>
+              )}
+              {window.luminaDesktop?.openTimelapseFolder && (
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => void window.luminaDesktop?.openTimelapseFolder?.()}
+                >
+                  <Icon name="folder" size={14} />
+                  延时视频目录
+                </button>
+              )}
+            </div>
           </section>
 
           <section className="settings-section">

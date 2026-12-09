@@ -68,6 +68,23 @@ declare global {
       clearRecovery: () => Promise<boolean>;
       listSessions: () => Promise<Array<Record<string, unknown>>>;
       saveSession: (session: unknown) => Promise<boolean>;
+      listTodos?: () => Promise<Array<Record<string, unknown>>>;
+      upsertTodo?: (todo: unknown) => Promise<Record<string, unknown>>;
+      deleteTodo?: (id: string) => Promise<boolean>;
+      onTodosUpdated?: (callback: () => void) => () => void;
+      getTimelapseStatus?: () => Promise<TimelapseStatus>;
+      getTimelapseConfig?: () => Promise<TimelapseConfig>;
+      setTimelapseConfig?: (config: TimelapseConfig) => Promise<TimelapseConfig>;
+      getTimelapseVideo?: (sessionId: string) => Promise<TimelapseVideoPayload>;
+      deleteTimelapseVideo?: (sessionId: string) => Promise<boolean>;
+      openTimelapseFolder?: () => Promise<boolean>;
+      getSyncConfig?: () => Promise<SyncConfigPublic>;
+      updateSyncConfig?: (patch: SyncConfigPatch) => Promise<SyncConfigPublic>;
+      startDropboxAuth?: (appKey: string, openBrowser?: boolean) => Promise<PkceStartResult>;
+      finishDropboxAuth?: (code: string, verifier?: string) => Promise<SyncConfigPublic>;
+      syncNow?: () => Promise<SyncResult>;
+      onSyncUpdated?: (callback: (config: SyncConfigPublic) => void) => () => void;
+      openExternalUrl?: (url: string) => Promise<boolean>;
     };
   }
 
@@ -76,6 +93,78 @@ declare global {
     breakMin: number;
     scene: "writing" | "reading" | "paper";
     countUp: boolean;
+    timelapse?: boolean;
+  }
+
+  interface TimelapseConfig {
+    enabled: boolean;
+    intervalSec: number;
+    blacklist: string[];
+    maxStorageMb: number;
+  }
+
+  interface TimelapseStatus {
+    enabled: boolean;
+    recording: boolean;
+    paused: boolean;
+    capturedFrames: number;
+    intervalSec: number;
+    backend: string;
+    storageBytes: number;
+    clipCount: number;
+    statusNote?: string | null;
+  }
+
+  interface TimelapseVideoPayload {
+    sessionId: string;
+    frames: number;
+    intervalSec: number;
+    durationSec: number;
+    sizeBytes: number;
+    filePath: string;
+    videoDataUrl: string;
+    posterDataUrl?: string | null;
+  }
+
+  interface SyncConfigPublic {
+    enabled: boolean;
+    mode: "dropbox_api" | "dropbox_folder" | string;
+    appKey: string;
+    hasAccessToken: boolean;
+    hasRefreshToken: boolean;
+    remotePath: string;
+    localFolder: string;
+    autoSyncOnFinish: boolean;
+    deviceId: string;
+    lastSyncAt?: number | null;
+    lastSyncStatus?: string | null;
+  }
+
+  interface SyncConfigPatch {
+    enabled?: boolean;
+    mode?: string;
+    appKey?: string;
+    accessToken?: string;
+    clearAuth?: boolean;
+    remotePath?: string;
+    localFolder?: string;
+    autoSyncOnFinish?: boolean;
+  }
+
+  interface PkceStartResult {
+    authUrl: string;
+    verifier: string;
+  }
+
+  interface SyncResult {
+    ok: boolean;
+    syncedAt: number;
+    pulledSessions: number;
+    pulledTodos: number;
+    totalSessions: number;
+    totalTodos: number;
+    payloadBytes: number;
+    message: string;
   }
 
   interface AdaptiveTheme {
@@ -111,6 +200,10 @@ declare global {
       cpm: number;
       posture: number;
       tag: string;
+      curve?: number[];
+      timelapsePath?: string;
+      timelapseFrames?: number;
+      timelapseInterval?: number;
     };
     elapsedSec: number;
     plannedSec: number;
@@ -129,6 +222,10 @@ declare global {
     durationMin: number;
     breakMin: number;
     countUp: boolean;
+    timelapseEnabled?: boolean;
+    timelapseFrames?: number;
+    timelapseInterval?: number;
+    startedAtMs?: number | null;
     plannedSec: number;
     elapsedSec: number;
     restTotalSec: number;

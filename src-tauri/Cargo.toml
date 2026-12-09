@@ -1,6 +1,6 @@
 [package]
 name = "luminadesk"
-version = "1.1.0"
+version = "1.5.0"
 description = "LuminaDesk desktop focus companion"
 authors = ["LuminaDesk"]
 edition = "2021"

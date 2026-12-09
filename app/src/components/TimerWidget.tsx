@@ -290,6 +290,15 @@ export function TimerWidget() {
           </div>
 
           <div className="tw-head-actions">
+            <button
+              type="button"
+              className="tw-icon-btn"
+              onClick={() => window.luminaDesktop?.openMain?.("dashboard")}
+              title="打开软件主界面（专注中也可随时查看）"
+              aria-label="打开软件主界面"
+            >
+              <Icon name="layout" size={13} />
+            </button>
             {isIdle && (
               <button
                 type="button"
@@ -368,6 +377,7 @@ export function TimerWidget() {
                         breakMin: state.breakMin,
                         scene: state.scene,
                         countUp: state.countUp,
+                        timelapse: state.timelapseEnabled ?? true,
                       },
                       false,
                     );

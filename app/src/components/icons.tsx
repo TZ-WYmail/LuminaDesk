@@ -35,7 +35,14 @@ export type IconName =
   | "database"
   | "lock"
   | "sun"
-  | "leaf";
+  | "leaf"
+  | "cloud"
+  | "list"
+  | "trash"
+  | "folder"
+  | "link"
+  | "chevron-left"
+  | "layout";
 
 const paths: Record<IconName, ReactNode> = {
   settings: (
@@ -203,6 +210,41 @@ const paths: Record<IconName, ReactNode> = {
     <>
       <path d="M20 4C10 4 4 8 4 15c0 2.5 2 5 5 5 7 0 11-6 11-16z" />
       <path d="M4 21c1.5-6 5-10 10-13" />
+    </>
+  ),
+  cloud: (
+    <>
+      <path d="M17.5 19H7a4.5 4.5 0 0 1-.8-8.93A6 6 0 0 1 18 11a3.5 3.5 0 0 1-.5 8z" />
+    </>
+  ),
+  list: (
+    <>
+      <path d="M9 6h11M9 12h11M9 18h11" />
+      <path d="m4 6 1.2 1.2L7.5 5M4 12l1.2 1.2 2.3-2.2M4 18h.01" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+      <path d="M10 11v5M14 11v5" />
+    </>
+  ),
+  folder: (
+    <>
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+    </>
+  ),
+  link: (
+    <>
+      <path d="M14 3h7v7M10 14 21 3" />
+      <path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5" />
+    </>
+  ),
+  "chevron-left": <path d="m15 6-6 6 6 6" />,
+  layout: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M3 9h18M9 9v11" />
     </>
   ),
 };

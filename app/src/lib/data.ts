@@ -577,9 +577,10 @@ export function createSessionFromRecap(recap: RecapData, scene: SceneId): Sessio
   const now = new Date();
   const startedAt = new Date(now.getTime() - recap.minutes * 60_000);
   return {
-    id: `live-${Date.now()}`,
+    id: recap.sessionId || `live-${Date.now()}`,
     dateKey: dateKey(startedAt),
     start: `${pad(startedAt.getHours())}:${pad(startedAt.getMinutes())}`,
+    startedAt: startedAt.getTime(),
     minutes: recap.minutes,
     planned: recap.planned,
     scene,
@@ -589,6 +590,10 @@ export function createSessionFromRecap(recap: RecapData, scene: SceneId): Sessio
     cpm: recap.cpm,
     posture: recap.postureScore,
     tag: recap.tag,
+    curve: recap.curve,
+    timelapseFrames: recap.timelapseFrames,
+    timelapseInterval: recap.timelapseInterval ?? 30,
+    updatedAt: now.getTime(),
   };
 }
 
@@ -603,6 +608,13 @@ export function createLiveRecap(
     kpm: number;
     cpm: number;
     curve: number[];
+  },
+  meta?: {
+    sessionId?: string;
+    dateLabel?: string;
+    timelapseFrames?: number;
+    timelapseInterval?: number;
+    hasTimelapse?: boolean;
   },
 ): RecapData {
   const scene = sceneById(sceneId);
@@ -726,9 +738,17 @@ export function createLiveRecap(
         ? "下一轮建议 30 分钟阅读 + 5 分钟摘录，用主动复述替代被动划线。"
         : "下一轮建议 40 分钟纸笔推演，每 20 分钟起身活动 2 分钟。";
 
+  const resolvedFrames =
+    meta?.timelapseFrames !== undefined
+      ? meta.timelapseFrames
+      : stats
+        ? 0
+        : Math.max(1, Math.round((minutes * 60) / 30));
+
   return {
-    id: `recap-${Date.now()}`,
-    dateLabel: `今天 ${pad(now.getHours())}:${pad(now.getMinutes())}`,
+    id: meta?.sessionId ? `recap-${meta.sessionId}` : `recap-${Date.now()}`,
+    sessionId: meta?.sessionId,
+    dateLabel: meta?.dateLabel ?? `今天 ${pad(now.getHours())}:${pad(now.getMinutes())}`,
     minutes,
     planned,
     scene: sceneId,
@@ -747,12 +767,279 @@ export function createLiveRecap(
     diagnosis,
     postureNote,
     suggestion,
-    timelapseFrames: stats
-      ? 0
-      : Math.max(1, Math.round((minutes * 60) / 30)),
-    timelapseSeconds: stats
-      ? 0
-      : Math.max(1, Math.round((minutes * 60) / 30) / 24),
+    timelapseFrames: resolvedFrames,
+    timelapseSeconds:
+      resolvedFrames > 0 ? Math.max(1, Number((resolvedFrames / 24).toFixed(1))) : 0,
+    timelapseInterval: meta?.timelapseInterval ?? 30,
+    hasTimelapse: meta?.hasTimelapse ?? resolvedFrames > 0,
+  };
+}
+
+export function formatMinuteOfDay(totalMinutes: number): string {
+  const clamped = Math.max(0, Math.min(1440, Math.round(totalMinutes)));
+  if (clamped === 1440) return "24:00";
+  const hh = Math.floor(clamped / 60) % 24;
+  const mm = clamped % 60;
+  return `${pad(hh)}:${pad(mm)}`;
+}
+
+export function synthesizeSessionCurve(session: Pick<Session, "id" | "minutes" | "kpm" | "curve">): number[] {
+  if (session.curve && session.curve.length >= 2) {
+    return session.curve;
+  }
+  const points = Math.min(24, Math.max(8, session.minutes || 12));
+  if ((session.kpm ?? 0) <= 0) {
+    return Array.from({ length: points }, () => 0);
+  }
+  const rng = mulberry32(hashString(`${session.id}-${session.minutes}-${session.kpm}`));
+  const curve: number[] = [];
+  let val = 0.56 + rng() * 0.18;
+  for (let i = 0; i < points; i += 1) {
+    const edge = i === 0 ? 0.76 : i === points - 1 ? 0.9 : 1;
+    val = Math.max(0.24, Math.min(0.98, val + (rng() - 0.48) * 0.16));
+    curve.push(Number((val * edge).toFixed(3)));
+  }
+  return curve;
+}
+
+export function buildRecapFromSession(session: Session): RecapData {
+  const curve = synthesizeSessionCurve(session);
+  const frames = session.timelapseFrames ?? 0;
+  const hasTimelapse = Boolean(session.timelapsePath || frames > 0);
+  const built = createLiveRecap(
+    Math.max(60, session.minutes * 60),
+    Math.max(60, (session.planned || session.minutes) * 60),
+    session.scene,
+    new Date(),
+    {
+      netInput: session.netInput,
+      deleteRate: session.deleteRate,
+      kpm: session.kpm,
+      cpm: session.cpm,
+      curve,
+    },
+    {
+      sessionId: session.id,
+      dateLabel: `${session.dateKey} ${session.start}`,
+      timelapseFrames: frames,
+      timelapseInterval: session.timelapseInterval ?? 30,
+      hasTimelapse,
+    },
+  );
+  return {
+    ...built,
+    tag: session.tag || built.tag,
+    postureScore: session.posture || built.postureScore,
+  };
+}
+
+export interface RhythmBin {
+  index: number;
+  startMin: number;
+  endMin: number;
+  label: string;
+  kpm: number;
+  active: boolean;
+  sessionId?: string;
+  scene?: SceneId;
+}
+
+export interface RhythmSegment {
+  id: string;
+  startClock: string;
+  endClock: string;
+  startMin: number;
+  endMin: number;
+  leftPct: number;
+  widthPct: number;
+  minutes: number;
+  kpm: number;
+  cpm: number;
+  netInput: number;
+  scene: SceneId;
+  hasTimelapse: boolean;
+  isLive?: boolean;
+}
+
+export interface DayRhythmTimeline {
+  axisStartMin: number;
+  axisEndMin: number;
+  axisLabels: string[];
+  bins: RhythmBin[];
+  segments: RhythmSegment[];
+  maxKpm: number;
+  avgKpm: number;
+  peakBin: RhythmBin | null;
+  nowPct: number | null;
+}
+
+function parseClockMinutes(clock: string): number {
+  const [hRaw, mRaw] = (clock || "09:00").split(":");
+  const h = Number(hRaw);
+  const m = Number(mRaw);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return 540;
+  return Math.max(0, Math.min(1439, h * 60 + m));
+}
+
+export function buildDayRhythmTimeline(
+  sessions: Session[],
+  options?: {
+    liveState?: DesktopState | null;
+    isToday?: boolean;
+    now?: Date;
+  },
+): DayRhythmTimeline {
+  const now = options?.now ?? new Date();
+  const isToday = Boolean(options?.isToday);
+  const live = isToday && options?.liveState?.mode === "focusing" ? options.liveState : null;
+
+  const workingSessions: Array<Session & { isLive?: boolean }> = [...sessions];
+  if (live) {
+    const liveMinutes = Math.max(1, Math.ceil(live.elapsedSec / 60));
+    const startedMs = live.startedAtMs ?? now.getTime() - live.elapsedSec * 1000;
+    const startedDate = new Date(startedMs);
+    workingSessions.push({
+      id: "__live__",
+      dateKey: dateKey(now),
+      start: `${pad(startedDate.getHours())}:${pad(startedDate.getMinutes())}`,
+      minutes: liveMinutes,
+      planned: live.durationMin || liveMinutes,
+      scene: live.scene,
+      netInput: live.netInput,
+      deleteRate: live.deleteRate,
+      kpm: live.kpm,
+      cpm: live.cpm,
+      posture: 0,
+      tag: "专注进行中",
+      curve: live.curve && live.curve.length ? live.curve : [live.kpm > 0 ? 0.65 : 0],
+      isLive: true,
+    });
+  }
+
+  const earliestStart = workingSessions.reduce((minVal, item) => {
+    return Math.min(minVal, parseClockMinutes(item.start));
+  }, 360);
+  const axisStartMin = earliestStart < 360 ? 0 : 360;
+  const axisEndMin = 1440;
+  const spanMin = axisEndMin - axisStartMin;
+  const binCount = 72;
+  const binWidth = spanMin / binCount;
+
+  const bins: RhythmBin[] = Array.from({ length: binCount }, (_, index) => {
+    const startMin = axisStartMin + index * binWidth;
+    const endMin = startMin + binWidth;
+    return {
+      index,
+      startMin,
+      endMin,
+      label: `${formatMinuteOfDay(startMin)}–${formatMinuteOfDay(endMin)}`,
+      kpm: 0,
+      active: false,
+    };
+  });
+
+  const binWeight = new Array<number>(binCount).fill(0);
+  const binSum = new Array<number>(binCount).fill(0);
+
+  const segments: RhythmSegment[] = workingSessions.map((session) => {
+    const sStart = parseClockMinutes(session.start);
+    const dur = Math.max(1, session.minutes);
+    const sEnd = Math.min(1440, sStart + dur);
+    const curve = synthesizeSessionCurve(session);
+    const curveMean =
+      curve.reduce((acc, v) => acc + v, 0) / Math.max(1, curve.length);
+
+    const sampleSteps = Math.max(4, Math.min(96, dur * 2));
+    for (let step = 0; step < sampleSteps; step += 1) {
+      const frac = (step + 0.5) / sampleSteps;
+      const minutePos = sStart + frac * (sEnd - sStart);
+      if (minutePos < axisStartMin || minutePos >= axisEndMin) continue;
+      const binIdx = Math.min(
+        binCount - 1,
+        Math.max(0, Math.floor((minutePos - axisStartMin) / binWidth)),
+      );
+      const cPos = frac * (curve.length - 1);
+      const lo = Math.floor(cPos);
+      const hi = Math.min(curve.length - 1, lo + 1);
+      const t = cPos - lo;
+      const normVal = curve[lo] * (1 - t) + curve[hi] * t;
+      const estKpm =
+        curveMean > 0.001
+          ? Math.max(0, (normVal / curveMean) * session.kpm)
+          : session.kpm;
+      binSum[binIdx] += estKpm;
+      binWeight[binIdx] += 1;
+      bins[binIdx].active = true;
+      bins[binIdx].sessionId = session.id;
+      bins[binIdx].scene = session.scene;
+    }
+
+    const clampedStart = Math.max(axisStartMin, sStart);
+    const clampedEnd = Math.max(clampedStart + 2, sEnd);
+    const leftPct = Math.max(0, Math.min(100, ((clampedStart - axisStartMin) / spanMin) * 100));
+    const widthPct = Math.max(
+      1.3,
+      Math.min(100 - leftPct, ((clampedEnd - clampedStart) / spanMin) * 100),
+    );
+
+    return {
+      id: session.id,
+      startClock: session.start,
+      endClock: formatMinuteOfDay(sEnd),
+      startMin: sStart,
+      endMin: sEnd,
+      leftPct,
+      widthPct,
+      minutes: session.minutes,
+      kpm: session.kpm,
+      cpm: session.cpm,
+      netInput: session.netInput,
+      scene: session.scene,
+      hasTimelapse: Boolean(session.timelapsePath || (session.timelapseFrames ?? 0) > 0),
+      isLive: session.isLive,
+    };
+  });
+
+  let peakBin: RhythmBin | null = null;
+  let activeKpmSum = 0;
+  let activeBinCount = 0;
+
+  for (let i = 0; i < binCount; i += 1) {
+    if (binWeight[i] > 0) {
+      const kpm = Math.round(binSum[i] / binWeight[i]);
+      bins[i].kpm = kpm;
+      activeKpmSum += kpm;
+      activeBinCount += 1;
+      if (!peakBin || kpm > peakBin.kpm) {
+        peakBin = bins[i];
+      }
+    }
+  }
+
+  const maxKpm = Math.max(40, peakBin?.kpm ?? 0);
+  const avgKpm = activeBinCount > 0 ? Math.round(activeKpmSum / activeBinCount) : 0;
+
+  let nowPct: number | null = null;
+  if (isToday) {
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+    nowPct = Math.max(0, Math.min(100, ((nowMin - axisStartMin) / spanMin) * 100));
+  }
+
+  const axisLabels =
+    axisStartMin === 0
+      ? ["00:00", "06:00", "12:00", "18:00", "24:00"]
+      : ["06:00", "10:30", "15:00", "19:30", "24:00"];
+
+  return {
+    axisStartMin,
+    axisEndMin,
+    axisLabels,
+    bins,
+    segments,
+    maxKpm,
+    avgKpm,
+    peakBin: peakBin && peakBin.kpm > 0 ? peakBin : null,
+    nowPct,
   };
 }
 

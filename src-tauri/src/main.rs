@@ -2,7 +2,9 @@
 
 mod environment;
 mod store;
+mod sync;
 mod telemetry;
+mod timelapse;
 mod wallpaper;
 
 use rusqlite::Connection;
@@ -47,6 +49,10 @@ impl SessionMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FocusConfigPayload {
@@ -54,6 +60,8 @@ struct FocusConfigPayload {
     break_min: u64,
     scene: String,
     count_up: bool,
+    #[serde(default = "default_true")]
+    timelapse: bool,
 }
 
 impl Default for FocusConfigPayload {
@@ -63,6 +71,7 @@ impl Default for FocusConfigPayload {
             break_min: 5,
             scene: "writing".into(),
             count_up: false,
+            timelapse: true,
         }
     }
 }
@@ -110,6 +119,10 @@ struct DesktopState {
     duration_min: u64,
     break_min: u64,
     count_up: bool,
+    timelapse_enabled: bool,
+    timelapse_frames: u64,
+    timelapse_interval: u64,
+    started_at_ms: Option<i64>,
     planned_sec: u64,
     elapsed_sec: u64,
     rest_total_sec: u64,
@@ -228,6 +241,8 @@ struct AppState {
     telemetry: Mutex<Telemetry>,
     runtime: Mutex<SessionRuntime>,
     adaptive_theme: Mutex<AdaptiveTheme>,
+    timelapse: Mutex<timelapse::TimelapseManager>,
+    sync: Mutex<sync::SyncManager>,
     store: Mutex<Option<Connection>>,
     layout: Mutex<DesktopLayout>,
     drag: Mutex<Option<DragState>>,
@@ -572,6 +587,7 @@ fn compute_session_tag(minutes: u64, delete_rate: f64, curve: &[f64]) -> String 
 fn build_desktop_state(state: &AppState) -> DesktopState {
     let runtime = state.runtime.lock().unwrap();
     let telemetry = state.telemetry.lock().unwrap();
+    let timelapse = state.timelapse.lock().unwrap();
     let snapshot = telemetry.snapshot();
     let char_estimate = (snapshot.typing_keys as f64 / 2.5).round() as u64;
     let net_input = char_estimate.saturating_sub(snapshot.delete_count);
@@ -595,6 +611,14 @@ fn build_desktop_state(state: &AppState) -> DesktopState {
         duration_min: runtime.config.duration_min,
         break_min: runtime.config.break_min,
         count_up: runtime.config.count_up,
+        timelapse_enabled: timelapse.config.enabled && runtime.config.timelapse,
+        timelapse_frames: timelapse.live_frame_count(),
+        timelapse_interval: timelapse.config.interval_sec,
+        started_at_ms: if telemetry.active() {
+            telemetry.started_ms().map(|v| v as i64)
+        } else {
+            None
+        },
         planned_sec,
         elapsed_sec: snapshot.elapsed_sec,
         rest_total_sec: runtime.rest_total_sec,
@@ -791,8 +815,32 @@ fn complete_focus_internal(app: &tauri::AppHandle, state: &AppState) -> Option<F
             .unwrap_or_else(|| ("1970-01-01".into(), "00:00".into()))
     };
 
+    let session_id = format!("live-{}", store::now_millis());
+    let (lapse_work, max_storage_mb, default_interval) = {
+        let mut mgr = state.timelapse.lock().unwrap();
+        let max_mb = mgr.config.max_storage_mb;
+        let def_int = mgr.config.interval_sec as i64;
+        (mgr.finish_and_take_workdir(), max_mb, def_int)
+    };
+
+    let (timelapse_path, timelapse_frames, timelapse_interval) =
+        if let Some((work_dir, interval_sec)) = lapse_work {
+            match timelapse::synthesize_from_workdir(
+                &state.data_dir,
+                &work_dir,
+                &session_id,
+                interval_sec,
+                max_storage_mb,
+            ) {
+                Some((mp4, frames, interval)) => (Some(mp4), frames, interval),
+                None => (None, 0, interval_sec as i64),
+            }
+        } else {
+            (None, 0, default_interval)
+        };
+
     let session = store::Session {
-        id: format!("live-{}", store::now_millis()),
+        id: session_id,
         date_key,
         start: start_clock,
         started_at: Some(started_ms_i64),
@@ -805,6 +853,11 @@ fn complete_focus_internal(app: &tauri::AppHandle, state: &AppState) -> Option<F
         cpm: summary.snapshot.cpm as i64,
         posture: 0,
         tag,
+        curve: summary.curve.clone(),
+        timelapse_path,
+        timelapse_frames,
+        timelapse_interval,
+        updated_at: store::now_millis(),
     };
 
     {
@@ -813,6 +866,8 @@ fn complete_focus_internal(app: &tauri::AppHandle, state: &AppState) -> Option<F
             let _ = store::save_session(c, &session);
         }
     }
+
+    trigger_background_auto_sync(app.clone());
 
     let payload = FinishedSessionPayload {
         session,
@@ -933,6 +988,7 @@ fn quit_application(app: &tauri::AppHandle) {
             return;
         }
         save_all_visible_layouts(app, &state);
+        state.timelapse.lock().unwrap().cancel_recording();
         if state.telemetry.lock().unwrap().active() {
             write_recovery(&state);
         }
@@ -1185,10 +1241,14 @@ fn start_focus(
         runtime.timer_expanded = false;
         runtime.config.clone()
     };
-    let _ = resolved_config;
     clear_recovery_file(&state);
     ensure_hook(&app);
     state.telemetry.lock().unwrap().start();
+    if resolved_config.timelapse {
+        state.timelapse.lock().unwrap().start_recording(&state.data_dir);
+    } else {
+        state.timelapse.lock().unwrap().cancel_recording();
+    }
     sync_timer_height(&app, &state);
     if hide_main_window.unwrap_or(false) {
         let _ = hide_main(app.clone(), state.clone());
@@ -1205,8 +1265,10 @@ fn toggle_pause(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
             let mut telemetry = state.telemetry.lock().unwrap();
             if telemetry.paused() {
                 telemetry.resume();
+                state.timelapse.lock().unwrap().set_paused(false);
             } else {
                 telemetry.pause();
+                state.timelapse.lock().unwrap().set_paused(true);
             }
         }
         SessionMode::Resting => {
@@ -1240,6 +1302,7 @@ fn cancel_focus(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
             telemetry.stop();
         }
     }
+    state.timelapse.lock().unwrap().cancel_recording();
     clear_recovery_file(&state);
     apply_timer_ghost(&app, &state, false);
     {
@@ -1374,6 +1437,7 @@ fn start_telemetry(
     {
         let mut runtime = state.runtime.lock().unwrap();
         runtime.config.scene = meta.scene;
+        runtime.config.timelapse = meta.timelapse;
         if meta.planned_sec > 0 {
             runtime.config.duration_min = (meta.planned_sec / 60).max(1);
             runtime.config.count_up = false;
@@ -1387,6 +1451,11 @@ fn start_telemetry(
     clear_recovery_file(&state);
     ensure_hook(&app);
     let snapshot = state.telemetry.lock().unwrap().start();
+    if meta.timelapse {
+        state.timelapse.lock().unwrap().start_recording(&state.data_dir);
+    } else {
+        state.timelapse.lock().unwrap().cancel_recording();
+    }
     emit_desktop_state(&app, &state);
     StartResult { ok: true, snapshot }
 }
@@ -1394,6 +1463,7 @@ fn start_telemetry(
 #[tauri::command]
 fn pause_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Snapshot {
     let snapshot = state.telemetry.lock().unwrap().pause();
+    state.timelapse.lock().unwrap().set_paused(true);
     emit_desktop_state(&app, &state);
     snapshot
 }
@@ -1401,6 +1471,7 @@ fn pause_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Snapshot {
 #[tauri::command]
 fn resume_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Snapshot {
     let snapshot = state.telemetry.lock().unwrap().resume();
+    state.timelapse.lock().unwrap().set_paused(false);
     emit_desktop_state(&app, &state);
     snapshot
 }
@@ -1413,6 +1484,7 @@ fn snapshot_telemetry(state: State<AppState>) -> Snapshot {
 #[tauri::command]
 fn stop_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Summary {
     let summary = state.telemetry.lock().unwrap().stop();
+    state.timelapse.lock().unwrap().cancel_recording();
     clear_recovery_file(&state);
     {
         let mut runtime = state.runtime.lock().unwrap();
@@ -1422,6 +1494,35 @@ fn stop_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Summary {
     }
     emit_desktop_state(&app, &state);
     summary
+}
+
+fn trigger_background_auto_sync(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let should_run = {
+            let sync_mgr = state.sync.lock().unwrap();
+            sync_mgr.config.enabled && sync_mgr.config.auto_sync_on_finish
+        };
+        if !should_run {
+            return;
+        }
+        let res = {
+            let mut sync_mgr = state.sync.lock().unwrap();
+            let mut store_guard = state.store.lock().unwrap();
+            match store_guard.as_mut() {
+                Some(conn) => sync_mgr.sync_now(&state.data_dir, conn),
+                None => return,
+            }
+        };
+        if res.is_ok() {
+            let _ = app.emit("sessions:updated", ());
+            let _ = app.emit("todos:updated", ());
+        }
+        let public_cfg = sync::SyncConfigPublic::from(&state.sync.lock().unwrap().config);
+        let _ = app.emit("sync:updated", &public_cfg);
+    });
 }
 
 #[tauri::command]
@@ -1445,6 +1546,219 @@ fn save_session(
     }
     drop(connection);
     let _ = app.emit("sessions:updated", ());
+    trigger_background_auto_sync(app);
+    Ok(true)
+}
+
+#[tauri::command]
+fn list_todos(state: State<AppState>) -> Result<Vec<store::TodoItem>, String> {
+    let connection = state.store.lock().unwrap();
+    match connection.as_ref() {
+        Some(connection) => store::list_todos(connection, false),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+fn upsert_todo(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    todo: store::TodoItem,
+) -> Result<store::TodoItem, String> {
+    let saved = {
+        let connection = state.store.lock().unwrap();
+        let conn = connection
+            .as_ref()
+            .ok_or_else(|| "database unavailable".to_string())?;
+        store::upsert_todo(conn, &todo)?
+    };
+    let _ = app.emit("todos:updated", ());
+    Ok(saved)
+}
+
+#[tauri::command]
+fn delete_todo(app: tauri::AppHandle, state: State<AppState>, id: String) -> Result<bool, String> {
+    let ok = {
+        let connection = state.store.lock().unwrap();
+        let conn = connection
+            .as_ref()
+            .ok_or_else(|| "database unavailable".to_string())?;
+        store::delete_todo(conn, &id)?
+    };
+    let _ = app.emit("todos:updated", ());
+    Ok(ok)
+}
+
+#[tauri::command]
+fn get_timelapse_status(state: State<AppState>) -> timelapse::TimelapseStatus {
+    state.timelapse.lock().unwrap().status(&state.data_dir)
+}
+
+#[tauri::command]
+fn get_timelapse_config(state: State<AppState>) -> timelapse::TimelapseConfig {
+    state.timelapse.lock().unwrap().config.clone()
+}
+
+#[tauri::command]
+fn set_timelapse_config(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    config: timelapse::TimelapseConfig,
+) -> timelapse::TimelapseConfig {
+    let updated = state
+        .timelapse
+        .lock()
+        .unwrap()
+        .update_config(&state.data_dir, config);
+    emit_desktop_state(&app, &state);
+    updated
+}
+
+#[tauri::command]
+fn get_timelapse_video(
+    state: State<AppState>,
+    session_id: String,
+) -> Result<timelapse::TimelapseVideoPayload, String> {
+    let (path_opt, frames, interval) = {
+        let connection = state.store.lock().unwrap();
+        if let Some(conn) = connection.as_ref() {
+            let sessions = store::list_sessions(conn)?;
+            if let Some(found) = sessions.into_iter().find(|s| s.id == session_id) {
+                (found.timelapse_path, found.timelapse_frames, found.timelapse_interval)
+            } else {
+                (None, 0, 30)
+            }
+        } else {
+            (None, 0, 30)
+        }
+    };
+    let resolved_path = match path_opt {
+        Some(p) => p,
+        None => {
+            let candidate = timelapse::timelapses_dir(&state.data_dir).join(format!("{session_id}.mp4"));
+            if candidate.exists() {
+                candidate.to_string_lossy().to_string()
+            } else {
+                return Err("该专注记录未包含延时摄影视频".into());
+            }
+        }
+    };
+    timelapse::load_video_payload(&session_id, &resolved_path, frames.max(1), interval.max(1))
+}
+
+#[tauri::command]
+fn delete_timelapse_video(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    let removed_path = {
+        let connection = state.store.lock().unwrap();
+        if let Some(conn) = connection.as_ref() {
+            store::clear_session_timelapse(conn, &session_id)?
+        } else {
+            None
+        }
+    };
+    if let Some(path_str) = removed_path {
+        let p = std::path::Path::new(&path_str);
+        let _ = fs::remove_file(p);
+        let _ = fs::remove_file(p.with_extension("jpg"));
+    }
+    let fallback = timelapse::timelapses_dir(&state.data_dir).join(format!("{session_id}.mp4"));
+    let _ = fs::remove_file(&fallback);
+    let _ = fs::remove_file(fallback.with_extension("jpg"));
+    let _ = app.emit("sessions:updated", ());
+    Ok(true)
+}
+
+#[tauri::command]
+fn open_timelapse_folder(state: State<AppState>) -> Result<bool, String> {
+    let dir = timelapse::timelapses_dir(&state.data_dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::process::Command::new("xdg-open")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("无法打开文件夹: {e}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn get_sync_config(state: State<AppState>) -> sync::SyncConfigPublic {
+    sync::SyncConfigPublic::from(&state.sync.lock().unwrap().config)
+}
+
+#[tauri::command]
+fn update_sync_config(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    patch: sync::SyncConfigPatch,
+) -> sync::SyncConfigPublic {
+    let updated = state.sync.lock().unwrap().apply_patch(&state.data_dir, patch);
+    let _ = app.emit("sync:updated", &updated);
+    updated
+}
+
+#[tauri::command]
+fn start_dropbox_auth(
+    state: State<AppState>,
+    app_key: String,
+    open_browser: Option<bool>,
+) -> Result<sync::PkceStartResult, String> {
+    let mut mgr = state.sync.lock().unwrap();
+    let res = mgr.start_pkce(&app_key)?;
+    mgr.save(&state.data_dir);
+    if open_browser.unwrap_or(true) {
+        let _ = std::process::Command::new("xdg-open").arg(&res.auth_url).spawn();
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn finish_dropbox_auth(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    code: String,
+    verifier: Option<String>,
+) -> Result<sync::SyncConfigPublic, String> {
+    let updated = state
+        .sync
+        .lock()
+        .unwrap()
+        .finish_pkce(&state.data_dir, &code, verifier.as_deref())?;
+    let _ = app.emit("sync:updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn sync_now(app: tauri::AppHandle, state: State<AppState>) -> Result<sync::SyncResult, String> {
+    let result = {
+        let mut sync_mgr = state.sync.lock().unwrap();
+        let mut store_guard = state.store.lock().unwrap();
+        let conn = store_guard
+            .as_mut()
+            .ok_or_else(|| "本地数据库不可用".to_string())?;
+        sync_mgr.sync_now(&state.data_dir, conn)
+    };
+    let public_cfg = sync::SyncConfigPublic::from(&state.sync.lock().unwrap().config);
+    let _ = app.emit("sync:updated", &public_cfg);
+    if result.is_ok() {
+        let _ = app.emit("sessions:updated", ());
+        let _ = app.emit("todos:updated", ());
+    }
+    result
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<bool, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("仅允许打开 HTTP/HTTPS 链接".into());
+    }
+    std::process::Command::new("xdg-open")
+        .arg(trimmed)
+        .spawn()
+        .map_err(|e| format!("无法启动浏览器: {e}"))?;
     Ok(true)
 }
 
@@ -1504,6 +1818,9 @@ fn main() {
             let mut initial_theme = wallpaper::sample_desktop_theme();
             initial_theme.fingerprint = wallpaper::wallpaper_fingerprint();
 
+            let timelapse_mgr = timelapse::TimelapseManager::load(&data_dir);
+            let sync_mgr = sync::SyncManager::load(&data_dir);
+
             app.manage(AppState {
                 telemetry: Mutex::new(Telemetry::new()),
                 runtime: Mutex::new(SessionRuntime {
@@ -1511,6 +1828,8 @@ fn main() {
                     ..SessionRuntime::default()
                 }),
                 adaptive_theme: Mutex::new(initial_theme),
+                timelapse: Mutex::new(timelapse_mgr),
+                sync: Mutex::new(sync_mgr),
                 store: Mutex::new(Some(connection)),
                 layout: Mutex::new(layout),
                 drag: Mutex::new(None),
@@ -1552,7 +1871,7 @@ fn main() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(state) = app.try_state::<AppState>() {
-                            let _ = open_main(app.clone(), state, None);
+                            let _ = open_main(app.clone(), state, Some("dashboard".into()));
                         }
                     }
                     "hide" => {
@@ -1633,6 +1952,21 @@ fn main() {
             stop_telemetry,
             list_sessions,
             save_session,
+            list_todos,
+            upsert_todo,
+            delete_todo,
+            get_timelapse_status,
+            get_timelapse_config,
+            set_timelapse_config,
+            get_timelapse_video,
+            delete_timelapse_video,
+            open_timelapse_folder,
+            get_sync_config,
+            update_sync_config,
+            start_dropbox_auth,
+            finish_dropbox_auth,
+            sync_now,
+            open_external_url,
             get_recovery,
             clear_recovery,
             get_app_info,

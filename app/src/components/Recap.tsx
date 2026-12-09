@@ -4,6 +4,7 @@ import { formatMinutes, sceneById } from "../lib/data";
 import { Icon } from "./icons";
 import { AreaChart } from "./Sparkline";
 import { FocusScene } from "./FocusScene";
+import { TimelapseModal } from "./TimelapseModal";
 
 export function Recap({
   recap,
@@ -21,6 +22,7 @@ export function Recap({
   onToast: (message: string) => void;
 }) {
   const [aiReady, setAiReady] = useState(false);
+  const [timelapseOpen, setTimelapseOpen] = useState(false);
   const scene = sceneById(recap.scene);
 
   useEffect(() => {
@@ -108,39 +110,42 @@ export function Recap({
             </div>
           </div>
 
-          {!production && <div className="lapse-card">
-            <div className="lapse-visual">
-              <div className="lapse-scene">
-                <span className="lapse-screen lapse-screen--one" />
-                <span className="lapse-screen lapse-screen--two" />
-                <span className="lapse-glow" />
+          {(recap.hasTimelapse || recap.timelapseFrames > 0 || !production) && (
+            <div className="lapse-card">
+              <div className="lapse-visual">
+                <div className="lapse-scene">
+                  <span className="lapse-screen lapse-screen--one" />
+                  <span className="lapse-screen lapse-screen--two" />
+                  <span className="lapse-glow" />
+                </div>
+                <span className="lapse-badge">TIMELAPSE</span>
+                <span className="lapse-time">{lapseLabel}</span>
+                <button
+                  type="button"
+                  className="lapse-play"
+                  onClick={() => setTimelapseOpen(true)}
+                  aria-label="播放延时摄影"
+                >
+                  <Icon name="play" size={15} />
+                </button>
               </div>
-              <span className="lapse-badge">TIMELAPSE</span>
-              <span className="lapse-time">{lapseLabel}</span>
+              <div className="lapse-copy">
+                <b>本段桌面延时摄影</b>
+                <span>
+                  {recap.timelapseFrames} 帧 · {recap.timelapseInterval ?? 30}s / 帧 · 已本地合成（不同步云端）
+                </span>
+              </div>
               <button
                 type="button"
-                className="lapse-play"
-                onClick={() => onToast("延时摄影播放 · 原型演示")}
-                aria-label="播放延时摄影"
+                className="lapse-more"
+                onClick={() => setTimelapseOpen(true)}
+                aria-label="全屏查看延时摄影"
+                title="打开延时摄影播放器"
               >
-                <Icon name="play" size={15} />
+                <Icon name="expand" size={15} />
               </button>
             </div>
-            <div className="lapse-copy">
-              <b>本段延时摄影</b>
-              <span>
-                {recap.timelapseFrames} 帧 · 30s / 帧 · 已本地合成
-              </span>
-            </div>
-            <button
-              type="button"
-              className="lapse-more"
-              onClick={() => onToast("已打开片段库（原型演示）")}
-              aria-label="打开片段库"
-            >
-              <Icon name="expand" size={15} />
-            </button>
-          </div>}
+          )}
 
           <div className={`ai-block ${aiReady ? "is-ready" : "is-thinking"}`}>
             <div className="ai-head">
@@ -212,6 +217,18 @@ export function Recap({
           </button>
         </footer>
       </div>
+
+      {timelapseOpen && (
+        <TimelapseModal
+          sessionId={recap.sessionId}
+          title={`${recap.dateLabel} · ${scene.name} 延时回放`}
+          fallbackFrames={recap.timelapseFrames}
+          fallbackInterval={recap.timelapseInterval ?? 30}
+          isSample={Boolean(recap.isSample || !production)}
+          onClose={() => setTimelapseOpen(false)}
+          onToast={onToast}
+        />
+      )}
     </div>
   );
 }

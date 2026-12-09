@@ -152,5 +152,31 @@ export function installTauriBridge() {
     clearRecovery: () => invoke("clear_recovery") as Promise<boolean>,
     listSessions: () => invoke("list_sessions") as Promise<Array<Record<string, unknown>>>,
     saveSession: (session) => invoke("save_session", { session }) as Promise<boolean>,
+    listTodos: () => invoke("list_todos") as Promise<Array<Record<string, unknown>>>,
+    upsertTodo: (todo) => invoke("upsert_todo", { todo }) as Promise<Record<string, unknown>>,
+    deleteTodo: (id) => invoke("delete_todo", { id }) as Promise<boolean>,
+    onTodosUpdated: (callback) => listenEvent<void>("todos:updated", () => callback()),
+    getTimelapseStatus: () => invoke("get_timelapse_status") as Promise<TimelapseStatus>,
+    getTimelapseConfig: () => invoke("get_timelapse_config") as Promise<TimelapseConfig>,
+    setTimelapseConfig: (config) =>
+      invoke("set_timelapse_config", { config }) as Promise<TimelapseConfig>,
+    getTimelapseVideo: (sessionId) =>
+      invoke("get_timelapse_video", { sessionId }) as Promise<TimelapseVideoPayload>,
+    deleteTimelapseVideo: (sessionId) =>
+      invoke("delete_timelapse_video", { sessionId }) as Promise<boolean>,
+    openTimelapseFolder: () => invoke("open_timelapse_folder") as Promise<boolean>,
+    getSyncConfig: () => invoke("get_sync_config") as Promise<SyncConfigPublic>,
+    updateSyncConfig: (patch) =>
+      invoke("update_sync_config", { patch }) as Promise<SyncConfigPublic>,
+    startDropboxAuth: (appKey, openBrowser = true) =>
+      invoke("start_dropbox_auth", { appKey, openBrowser }) as Promise<PkceStartResult>,
+    finishDropboxAuth: (code, verifier) =>
+      invoke("finish_dropbox_auth", {
+        code,
+        ...(verifier ? { verifier } : {}),
+      }) as Promise<SyncConfigPublic>,
+    syncNow: () => invoke("sync_now") as Promise<SyncResult>,
+    onSyncUpdated: (callback) => listenEvent<SyncConfigPublic>("sync:updated", callback),
+    openExternalUrl: (url) => invoke("open_external_url", { url }) as Promise<boolean>,
   };
 }

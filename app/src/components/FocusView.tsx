@@ -24,6 +24,7 @@ export function FocusView({
   externalState,
   onFinish,
   onCancel,
+  onBackToDashboard,
   onCollapse,
   onToast,
 }: {
@@ -34,6 +35,7 @@ export function FocusView({
   externalState?: DesktopState | null;
   onFinish: OnFinish;
   onCancel: () => void;
+  onBackToDashboard?: () => void;
   onCollapse?: () => void;
   onToast: (message: string) => void;
 }) {
@@ -574,10 +576,13 @@ export function FocusView({
           <b>{paused ? "已暂停" : "专注中"}</b>
           <span className="focus-status__divider" />
           <span>{scene.name}</span>
-          {!production && config.timelapse && (
+          {(externalState?.timelapseEnabled ?? config.timelapse) && (
             <span className="lapse-chip">
               <i />
-              LAPSE · 30s
+              LAPSE · {externalState?.timelapseInterval ?? 30}s
+              {externalState?.timelapseFrames
+                ? ` · ${externalState.timelapseFrames}帧`
+                : ""}
             </span>
           )}
           {!production && config.posture && (
@@ -589,6 +594,17 @@ export function FocusView({
         </div>
         <div className="focus-chrome__right">
           <span className="chrome-clock">{clock}</span>
+          {onBackToDashboard && (
+            <button
+              type="button"
+              className="chrome-btn"
+              onClick={onBackToDashboard}
+              title="专注保持后台运行，切回软件主界面查看数据与待办"
+            >
+              <Icon name="layout" size={14} />
+              查看主界面
+            </button>
+          )}
           {onCollapse && (
             <button
               type="button"

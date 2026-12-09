@@ -1,5 +1,11 @@
-import { useMemo, useState } from "react";
-import type { DayRecord, FocusConfig, SceneId } from "../types";
+import { useEffect, useMemo, useState } from "react";
+import type {
+  DayRecord,
+  FocusConfig,
+  SceneId,
+  Session,
+  TodoItem,
+} from "../types";
 import {
   formatClock,
   formatDateCN,
@@ -19,6 +25,9 @@ import { Toggle } from "./Toggle";
 import { StudyHeatmap, KeyboardHeatmap } from "./Heatmaps";
 import { DayDetail } from "./DayDetail";
 import { Sparkline } from "./Sparkline";
+import { TodayRhythmChart } from "./TodayRhythmChart";
+import { TodoSchedulePanel } from "./TodoSchedulePanel";
+import { TimelapseModal } from "./TimelapseModal";
 
 const SCENE_ICON: Record<SceneId, "code" | "book" | "pen"> = {
   writing: "code",
@@ -33,37 +42,92 @@ function compactDuration(minutes: number) {
 
 export function Dashboard({
   days,
+  todos,
   config,
   production,
+  desktopState,
+  webFocusing = false,
+  syncConfig,
+  requestedDayKey,
+  onClearRequestedDayKey,
   onChangeConfig,
   onStart,
+  onEnterFocusView,
+  onTogglePause,
+  onFinishFocus,
+  onCancelFocus,
+  onUpsertTodo,
+  onDeleteTodo,
+  onOpenSessionRecap,
+  onOpenSync,
   onOpenSettings,
   onPreviewRecap,
+  onToast,
 }: {
   days: DayRecord[];
+  todos: TodoItem[];
   config: FocusConfig;
   production: boolean;
+  desktopState?: DesktopState | null;
+  webFocusing?: boolean;
+  syncConfig?: SyncConfigPublic | null;
+  requestedDayKey?: string | null;
+  onClearRequestedDayKey?: () => void;
   onChangeConfig: (patch: Partial<FocusConfig>) => void;
   onStart: () => void;
+  onEnterFocusView?: () => void;
+  onTogglePause?: () => void;
+  onFinishFocus?: () => void;
+  onCancelFocus?: () => void;
+  onUpsertTodo: (todo: TodoItem) => Promise<void> | void;
+  onDeleteTodo: (id: string) => Promise<void> | void;
+  onOpenSessionRecap: (session: Session) => void;
+  onOpenSync: () => void;
   onOpenSettings: () => void;
   onPreviewRecap: () => void;
+  onToast: (message: string) => void;
 }) {
-  const [heatTab, setHeatTab] = useState<"study" | "input">("study");
+  const [panelTab, setPanelTab] = useState<"study" | "todo" | "input">("study");
   const [selectedDay, setSelectedDay] = useState<DayRecord | null>(null);
+  const [timelapseSession, setTimelapseSession] = useState<Session | null>(null);
+  const [tlInterval, setTlInterval] = useState<number>(30);
+
   const today = days[days.length - 1];
   const totals = totalsForDay(today);
   const week = weekTotals(days);
   const streak = streakDays(days);
   const duration = compactDuration(totals.minutes);
   const now = new Date();
-  const nowPercent = Math.min(
-    100,
-    Math.max(0, ((now.getHours() * 60 + now.getMinutes() - 360) / 1080) * 100),
-  );
-  const scene = sceneById(config.scene);
+  const activeSceneId =
+    desktopState?.mode === "focusing" ? desktopState.scene : config.scene;
+  const scene = sceneById(activeSceneId);
   const emptyYear = days.every((day) => day.minutes === 0);
 
-  const selectedCellKey = selectedDay?.key;
+  useEffect(() => {
+    window.luminaDesktop
+      ?.getTimelapseConfig?.()
+      .then((cfg) => {
+        if (cfg?.intervalSec) setTlInterval(cfg.intervalSec);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!requestedDayKey) return;
+    const target = days.find((d) => d.key === requestedDayKey);
+    if (target) {
+      setSelectedDay(target);
+    }
+    onClearRequestedDayKey?.();
+  }, [days, onClearRequestedDayKey, requestedDayKey]);
+
+  // Keep selectedDay synced if sessions or todos update while modal is open
+  const resolvedSelectedDay = useMemo(() => {
+    if (!selectedDay) return null;
+    return days.find((d) => d.key === selectedDay.key) ?? selectedDay;
+  }, [days, selectedDay]);
+
+  const selectedCellKey = resolvedSelectedDay?.key;
   const bestHour = useMemo(() => {
     const sessions = days.slice(-7).flatMap((day) => day.sessions);
     if (!sessions.length) return null;
@@ -75,6 +139,12 @@ export function Dashboard({
     const best = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
     return `${String(best[0]).padStart(2, "0")}:00`;
   }, [days]);
+
+  const openTodoCount = useMemo(
+    () =>
+      todos.filter((t) => !t.deleted && !t.done && t.dateKey === today.key).length,
+    [today.key, todos],
+  );
 
   const handleCell = (cell: HeatCell) => {
     const record = days.find((day) => day.key === cell.key);
@@ -91,6 +161,47 @@ export function Dashboard({
     onChangeConfig({ breakMin: next });
   };
 
+  const cycleTimelapseInterval = () => {
+    const order = [15, 30, 60];
+    const nextSec = order[(order.indexOf(tlInterval) + 1) % order.length];
+    setTlInterval(nextSec);
+    const api = window.luminaDesktop;
+    if (api?.getTimelapseConfig && api?.setTimelapseConfig) {
+      void api.getTimelapseConfig().then((cur) => {
+        void api.setTimelapseConfig?.({
+          ...cur,
+          enabled: true,
+          intervalSec: nextSec,
+        });
+      });
+    }
+    onChangeConfig({ timelapse: true });
+    onToast(`延时摄影采样间隔已设为 ${nextSec} 秒 / 帧`);
+  };
+
+  const isFocusing = desktopState?.mode === "focusing" || webFocusing;
+  const focusProgress =
+    desktopState?.mode === "focusing"
+      ? desktopState.countUp
+        ? (desktopState.elapsedSec % 900) / 900
+        : Math.min(1, desktopState.elapsedSec / Math.max(1, desktopState.plannedSec))
+      : 0.35;
+  const focusClock =
+    desktopState?.mode === "focusing"
+      ? formatClock(
+          desktopState.countUp
+            ? desktopState.elapsedSec
+            : Math.max(0, desktopState.plannedSec - desktopState.elapsedSec),
+        )
+      : formatClock(config.durationMin * 60);
+
+  const syncConnected = Boolean(
+    syncConfig &&
+      (syncConfig.mode === "dropbox_folder" ||
+        syncConfig.hasRefreshToken ||
+        syncConfig.hasAccessToken),
+  );
+
   const presets = [25, 50, 90];
 
   return (
@@ -104,6 +215,18 @@ export function Dashboard({
           </div>
         </div>
         <div className="top-right">
+          {isFocusing && onEnterFocusView && (
+            <button
+              type="button"
+              className="top-live-pill"
+              onClick={onEnterFocusView}
+              title="切换到沉浸专注页"
+            >
+              <i className="rec-dot" />
+              {desktopState?.paused ? "专注已暂停" : "专注进行中"} · {focusClock}
+              <Icon name="arrow-right" size={12} />
+            </button>
+          )}
           <div className="top-date">
             <span>
               {formatDateCN(today.date)} · {weekdayCN(today.date)}
@@ -122,6 +245,15 @@ export function Dashboard({
               )}
             </span>
           </div>
+          <button
+            type="button"
+            className={`sync-pill-btn ${syncConfig?.enabled && syncConnected ? "is-synced" : ""}`}
+            onClick={onOpenSync}
+            title="Dropbox 学习数据同步（不含视频数据）"
+          >
+            <Icon name="cloud" size={14} />
+            <span>{syncConfig?.enabled && syncConnected ? "Dropbox 已连" : "数据同步"}</span>
+          </button>
           <button
             className="icon-btn"
             onClick={onOpenSettings}
@@ -146,11 +278,12 @@ export function Dashboard({
               <span className="hello__dot">.</span>
             </h1>
             <p>
-              {emptyYear ? (
+              {emptyYear && !isFocusing ? (
                 <>还没有第一段记录。选一个场景，从 25 分钟开始。</>
               ) : (
                 <>
-                  今天有 <b>{formatMinutes(totals.minutes)}</b> 交给了真正重要的事。
+                  今天有 <b>{formatMinutes(totals.minutes)}</b> 交给了真正重要的事
+                  {openTodoCount > 0 ? ` · 还有 ${openTodoCount} 项待办待推进` : ""}。
                 </>
               )}
             </p>
@@ -180,7 +313,10 @@ export function Dashboard({
                 有效输入
               </div>
               <div className="stat__value">
-                {totals.netInput.toLocaleString("zh-CN")}
+                {(
+                  totals.netInput +
+                  (desktopState?.mode === "focusing" ? desktopState.netInput : 0)
+                ).toLocaleString("zh-CN")}
                 <em>字</em>
               </div>
               <div className="stat__foot">
@@ -191,13 +327,20 @@ export function Dashboard({
               <article className="stat stat--spark">
                 <div className="stat__label">
                   <Icon name="keyboard" size={13} />
-                  平均 KPM
+                  {desktopState?.mode === "focusing" ? "实时 KPM" : "平均 KPM"}
                 </div>
                 <div className="stat__value">
-                  {totals.kpm || 0}
+                  {(desktopState?.mode === "focusing"
+                    ? desktopState.kpm
+                    : totals.kpm) || 0}
                   <em>键/分</em>
                 </div>
-                <div className="stat__foot">CPM {totals.cpm || 0}</div>
+                <div className="stat__foot">
+                  CPM{" "}
+                  {(desktopState?.mode === "focusing"
+                    ? desktopState.cpm
+                    : totals.cpm) || 0}
+                </div>
               </article>
             ) : (
               <article className="stat stat--spark">
@@ -224,289 +367,409 @@ export function Dashboard({
             <div className="panel-head">
               <div>
                 <h2>
-                  {heatTab === "study" ? "专注日历" : "输入热力"}
+                  {panelTab === "study"
+                    ? "专注日历"
+                    : panelTab === "todo"
+                      ? "待办与时间轴日程"
+                      : "输入热力"}
                   <span className="panel-head__meta">
-                    {heatTab === "study" ? "近 32 周" : "键盘与节律"}
+                    {panelTab === "study"
+                      ? "近 32 周 · 点击任意格子回顾当日数据"
+                      : panelTab === "todo"
+                        ? "划拉时间轴自动新建日程"
+                        : "键盘与节律"}
                   </span>
                 </h2>
                 <p>
-                  {heatTab === "study"
+                  {panelTab === "study"
                     ? bestHour
-                      ? `最专注的时段在 ${bestHour} 附近`
-                      : "完成第一段专注后生成"
-                    : "键位频次仅计数，不记录任何字符"}
+                      ? `最专注的时段在 ${bestHour} 附近 · 点击热力格可打开数据回顾`
+                      : "点击任意日期格可回顾当日专注轨迹、频率曲线与待办完成情况"
+                    : panelTab === "todo"
+                      ? "左侧管理今日待办，右侧在时间轴按住上下划拉即可框选时段排程"
+                      : "键位频次仅计数，不记录任何字符"}
                 </p>
               </div>
-              {!production && (
-                <div className="seg-tabs" role="tablist" aria-label="热力图类型">
+              <div className="seg-tabs" role="tablist" aria-label="日历与待办模块切换">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={panelTab === "study"}
+                  className={panelTab === "study" ? "is-active" : ""}
+                  onClick={() => setPanelTab("study")}
+                >
+                  专注日历
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={panelTab === "todo"}
+                  className={panelTab === "todo" ? "is-active" : ""}
+                  onClick={() => setPanelTab("todo")}
+                >
+                  待办事项
+                  {openTodoCount > 0 && (
+                    <em className="seg-tabs__badge">{openTodoCount}</em>
+                  )}
+                </button>
+                {!production && (
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={heatTab === "study"}
-                    className={heatTab === "study" ? "is-active" : ""}
-                    onClick={() => setHeatTab("study")}
+                    aria-selected={panelTab === "input"}
+                    className={panelTab === "input" ? "is-active" : ""}
+                    onClick={() => setPanelTab("input")}
                   >
-                    专注
+                    键盘热力
                   </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={heatTab === "input"}
-                    className={heatTab === "input" ? "is-active" : ""}
-                    onClick={() => setHeatTab("input")}
-                  >
-                    键盘
-                  </button>
-                </div>
-              )}
+                )}
+              </div>
             </div>
-            {production ? (
-              emptyYear ? (
-                <div className="heat-empty">
-                  <span className="heat-empty__icon">
-                    <Icon name="sparkles" size={17} />
-                  </span>
-                  <div>
-                    <b>还没有专注记录</b>
-                    <p>完成第一段 25 分钟专注，这里会点亮第一格。</p>
-                  </div>
-                </div>
-              ) : (
-                <StudyHeatmap
-                  days={days}
-                  selectedKey={selectedCellKey}
-                  onSelect={handleCell}
-                />
-              )
-            ) : heatTab === "study" ? (
+
+            {panelTab === "study" ? (
               <StudyHeatmap
                 days={days}
                 selectedKey={selectedCellKey}
                 onSelect={handleCell}
+              />
+            ) : panelTab === "todo" ? (
+              <TodoSchedulePanel
+                dateKey={today.key}
+                dateLabel="今日"
+                todos={todos}
+                onUpsertTodo={onUpsertTodo}
+                onDeleteTodo={onDeleteTodo}
+                onFocusTodo={(todo) => {
+                  const dur =
+                    todo.startMin != null &&
+                    todo.endMin != null &&
+                    todo.endMin > todo.startMin
+                      ? Math.min(120, Math.max(5, todo.endMin - todo.startMin))
+                      : config.durationMin;
+                  onChangeConfig({
+                    scene: todo.scene || "writing",
+                    durationMin: dur,
+                    countUp: false,
+                  });
+                  onToast(
+                    `已载入「${todo.title}」(${dur} 分钟 · ${
+                      sceneById(todo.scene || "writing").name
+                    })`,
+                  );
+                }}
               />
             ) : (
               <KeyboardHeatmap days={days} />
             )}
           </div>
 
-          <div className="day-track">
-            <div className="day-track__head">
-              <span>今日轨迹</span>
-              <span>
-                {today.sessions.length} 段 ·{" "}
-                {today.sessions.length
-                  ? `${today.sessions[0].start} 开始`
-                  : "还没有开始"}
-              </span>
-            </div>
-            <div className="day-track__rail">
-              {today.sessions.map((session) => {
-                const [h, m] = session.start.split(":").map(Number);
-                const start = h * 60 + m;
-                const left = Math.max(0, ((start - 360) / 1080) * 100);
-                const width = Math.min(
-                  100 - left,
-                  (session.minutes / 1080) * 100,
-                );
-                return (
-                  <button
-                    key={session.id}
-                    type="button"
-                    className="day-track__segment"
-                    style={{ left: `${left}%`, width: `${Math.max(1.4, width)}%` }}
-                    title={`${session.start} · ${session.minutes} 分钟 · ${sceneById(session.scene).name}`}
-                    onClick={() => setSelectedDay(today)}
-                  />
-                );
-              })}
-              <span className="day-track__now" style={{ left: `${nowPercent}%` }}>
-                <i />
-              </span>
-            </div>
-            <div className="day-track__axis" aria-hidden="true">
-              <span>06:00</span>
-              <span>12:00</span>
-              <span>18:00</span>
-              <span>24:00</span>
-            </div>
-          </div>
+          <TodayRhythmChart
+            sessions={today.sessions}
+            liveState={desktopState}
+            isToday
+            variant="dashboard"
+            onSelectSession={(sessionId) => {
+              const found = today.sessions.find((s) => s.id === sessionId);
+              if (found) onOpenSessionRecap(found);
+            }}
+            onSelectOverview={() => setSelectedDay(today)}
+          />
         </section>
 
         <aside className="setup">
-          <div className="setup-head">
-            <h2>开始专注</h2>
-            <span>SESSION SETUP</span>
-          </div>
+          {isFocusing ? (
+            <>
+              <div className="setup-head">
+                <h2>{desktopState?.paused ? "专注已暂停" : "当前正在专注"}</h2>
+                <span>LIVE FOCUS</span>
+              </div>
 
-          <div className="setup-timer">
-            <TimerRing progress={config.countUp ? 0.32 : 0.015} size={116} stroke={3}>
-              <span className="setup-time">
-                {config.countUp ? "00:00" : formatClock(config.durationMin * 60)}
-              </span>
-              <span className="setup-time__label">
-                {config.countUp ? "正计时" : "专注时长"}
-              </span>
-            </TimerRing>
-          </div>
+              <div className="setup-timer">
+                <TimerRing progress={focusProgress} size={116} stroke={3.2}>
+                  <span className="setup-time">{focusClock}</span>
+                  <span className="setup-time__label">
+                    {desktopState?.countUp ? "正计时" : "本轮剩余"}
+                  </span>
+                </TimerRing>
+              </div>
 
-          <div className="preset-row" role="group" aria-label="专注时长预设">
-            {presets.map((preset) => (
-              <button
-                key={preset}
-                type="button"
-                className={
-                  !config.countUp && config.durationMin === preset ? "is-active" : ""
-                }
-                onClick={() =>
-                  onChangeConfig({ durationMin: preset, countUp: false })
-                }
-              >
-                {preset}
-                <small>min</small>
-              </button>
-            ))}
-            <button
-              type="button"
-              className={config.countUp ? "is-active" : ""}
-              onClick={() => onChangeConfig({ countUp: true })}
-              title="正计时，不设结束时间"
-            >
-              ∞
-              <small>正计时</small>
-            </button>
-          </div>
+              <div className="live-focus-stats">
+                <div>
+                  <span>当前场景</span>
+                  <b>{scene.name}</b>
+                </div>
+                <div>
+                  <span>实时 KPM</span>
+                  <b>{desktopState?.kpm ?? 0}</b>
+                </div>
+                <div>
+                  <span>本轮净输入</span>
+                  <b>{(desktopState?.netInput ?? 0).toLocaleString("zh-CN")} 字</b>
+                </div>
+                <div>
+                  <span>延时摄影</span>
+                  <b>
+                    {desktopState?.timelapseEnabled ?? config.timelapse
+                      ? `${desktopState?.timelapseFrames ?? 0} 帧 (${
+                          desktopState?.timelapseInterval ?? tlInterval
+                        }s)`
+                      : "未开启"}
+                  </b>
+                </div>
+              </div>
 
-          <div className="field-row">
-            <div className="field">
-              <span>专注</span>
-              <button
-                type="button"
-                className="step-btn"
-                onClick={() => changeDuration(-5)}
-                aria-label="减少专注时长"
-              >
-                <Icon name="minus" size={12} />
-              </button>
-              <b>{config.durationMin}</b>
-              <button
-                type="button"
-                className="step-btn"
-                onClick={() => changeDuration(5)}
-                aria-label="增加专注时长"
-              >
-                <Icon name="plus" size={12} />
-              </button>
-              <span className="field__unit">min</span>
-            </div>
-            <i className="field-divider" />
-            <div className="field">
-              <span>休息</span>
-              <button
-                type="button"
-                className="step-btn"
-                onClick={() => changeBreak(-1)}
-                aria-label="减少休息时长"
-              >
-                <Icon name="minus" size={12} />
-              </button>
-              <b>{config.breakMin}</b>
-              <button
-                type="button"
-                className="step-btn"
-                onClick={() => changeBreak(1)}
-                aria-label="增加休息时长"
-              >
-                <Icon name="plus" size={12} />
-              </button>
-              <span className="field__unit">min</span>
-            </div>
-          </div>
+              <div className="live-focus-actions">
+                {onEnterFocusView && (
+                  <button
+                    type="button"
+                    className="start-btn"
+                    onClick={onEnterFocusView}
+                  >
+                    <span>进入沉浸专注页</span>
+                    <span className="start-btn__icon">
+                      <Icon name="arrow-right" size={18} />
+                    </span>
+                  </button>
+                )}
+                <div className="live-focus-subactions">
+                  {onTogglePause && (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={onTogglePause}
+                    >
+                      <Icon
+                        name={desktopState?.paused ? "play" : "pause"}
+                        size={14}
+                      />
+                      {desktopState?.paused ? "继续专注" : "暂停"}
+                    </button>
+                  )}
+                  {onFinishFocus && (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={onFinishFocus}
+                    >
+                      <Icon name="stop" size={13} />
+                      结束并复盘
+                    </button>
+                  )}
+                  {onCancelFocus && (
+                    <button
+                      type="button"
+                      className="ghost-btn ghost-btn--danger"
+                      onClick={onCancelFocus}
+                      title="放弃本轮，不计入历史"
+                    >
+                      放弃
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="start-hint">
+                你可以在专注期间随时浏览热力图、今日频率图与待办日程
+              </p>
+            </>
+          ) : (
+            <>
+              <div className="setup-head">
+                <h2>开始专注</h2>
+                <span>SESSION SETUP</span>
+              </div>
 
-          <div className="scene-grid" role="group" aria-label="学习场景">
-            {SCENES.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`scene-card ${config.scene === item.id ? "is-active" : ""}`}
-                onClick={() => onChangeConfig({ scene: item.id })}
-              >
-                <span className="scene-card__icon">
-                  <Icon name={SCENE_ICON[item.id]} size={17} />
+              <div className="setup-timer">
+                <TimerRing
+                  progress={config.countUp ? 0.32 : 0.015}
+                  size={112}
+                  stroke={3}
+                >
+                  <span className="setup-time">
+                    {config.countUp
+                      ? "00:00"
+                      : formatClock(config.durationMin * 60)}
+                  </span>
+                  <span className="setup-time__label">
+                    {config.countUp ? "正计时" : "专注时长"}
+                  </span>
+                </TimerRing>
+              </div>
+
+              <div className="preset-row" role="group" aria-label="专注时长预设">
+                {presets.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className={
+                      !config.countUp && config.durationMin === preset
+                        ? "is-active"
+                        : ""
+                    }
+                    onClick={() =>
+                      onChangeConfig({ durationMin: preset, countUp: false })
+                    }
+                  >
+                    {preset}
+                    <small>min</small>
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className={config.countUp ? "is-active" : ""}
+                  onClick={() => onChangeConfig({ countUp: true })}
+                  title="正计时，不设结束时间"
+                >
+                  ∞
+                  <small>正计时</small>
+                </button>
+              </div>
+
+              <div className="field-row">
+                <div className="field">
+                  <span>专注</span>
+                  <button
+                    type="button"
+                    className="step-btn"
+                    onClick={() => changeDuration(-5)}
+                    aria-label="减少专注时长"
+                  >
+                    <Icon name="minus" size={12} />
+                  </button>
+                  <b>{config.durationMin}</b>
+                  <button
+                    type="button"
+                    className="step-btn"
+                    onClick={() => changeDuration(5)}
+                    aria-label="增加专注时长"
+                  >
+                    <Icon name="plus" size={12} />
+                  </button>
+                  <span className="field__unit">min</span>
+                </div>
+                <i className="field-divider" />
+                <div className="field">
+                  <span>休息</span>
+                  <button
+                    type="button"
+                    className="step-btn"
+                    onClick={() => changeBreak(-1)}
+                    aria-label="减少休息时长"
+                  >
+                    <Icon name="minus" size={12} />
+                  </button>
+                  <b>{config.breakMin}</b>
+                  <button
+                    type="button"
+                    className="step-btn"
+                    onClick={() => changeBreak(1)}
+                    aria-label="增加休息时长"
+                  >
+                    <Icon name="plus" size={12} />
+                  </button>
+                  <span className="field__unit">min</span>
+                </div>
+              </div>
+
+              <div className="scene-grid" role="group" aria-label="学习场景">
+                {SCENES.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`scene-card ${
+                      config.scene === item.id ? "is-active" : ""
+                    }`}
+                    onClick={() => onChangeConfig({ scene: item.id })}
+                  >
+                    <span className="scene-card__icon">
+                      <Icon name={SCENE_ICON[item.id]} size={17} />
+                    </span>
+                    <span className="scene-card__name">{item.name}</span>
+                    <span className="scene-card__en">{item.en}</span>
+                  </button>
+                ))}
+              </div>
+              <p className="scene-note">
+                <i />
+                {scene.hint}
+                <span>
+                  {production
+                    ? "真实键鼠频率 · 仅计数，不保存任何字符"
+                    : config.scene === "writing"
+                      ? "3 分钟滑动均值低于基准 25% 时轻提醒"
+                      : config.scene === "reading"
+                        ? "关闭键频提醒，只监测离座与滚动"
+                        : "完全关闭键鼠掉频提醒"}
                 </span>
-                <span className="scene-card__name">{item.name}</span>
-                <span className="scene-card__en">{item.en}</span>
+              </p>
+
+              <div className="toggle-stack">
+                <div className="toggle-row">
+                  <span className="toggle-row__icon">
+                    <Icon name="camera" size={15} />
+                  </span>
+                  <div className="toggle-row__copy">
+                    <b>桌面延时摄影</b>
+                    <span>
+                      <button
+                        type="button"
+                        className="lapse-interval-chip"
+                        onClick={cycleTimelapseInterval}
+                        title="点击切换采样间隔 (15s / 30s / 60s)"
+                      >
+                        {tlInterval} 秒 / 帧
+                      </button>{" "}
+                      · 本地合成 MP4
+                    </span>
+                  </div>
+                  <Toggle
+                    checked={config.timelapse}
+                    onChange={(timelapse) => {
+                      onChangeConfig({ timelapse });
+                      const api = window.luminaDesktop;
+                      if (api?.getTimelapseConfig && api?.setTimelapseConfig) {
+                        void api.getTimelapseConfig().then((cur) => {
+                          void api.setTimelapseConfig?.({
+                            ...cur,
+                            enabled: timelapse,
+                          });
+                        });
+                      }
+                    }}
+                    label="桌面延时摄影"
+                  />
+                </div>
+                {!production && (
+                  <div className="toggle-row">
+                    <span className="toggle-row__icon">
+                      <Icon name="posture" size={15} />
+                    </span>
+                    <div className="toggle-row__copy">
+                      <b>实时坐姿监测</b>
+                      <span>端侧推理 · 画面不落盘</span>
+                    </div>
+                    <Toggle
+                      checked={config.posture}
+                      onChange={(posture) => onChangeConfig({ posture })}
+                      label="实时坐姿监测"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <button className="start-btn" type="button" onClick={onStart}>
+                <span>开始学习</span>
+                <span className="start-btn__icon">
+                  <Icon name="arrow-right" size={18} />
+                </span>
               </button>
-            ))}
-          </div>
-          <p className="scene-note">
-            <i />
-            {scene.hint}
-            <span>
-              {production
-                ? "真实键鼠频率 · 仅计数，不保存任何字符"
-                : config.scene === "writing"
-                  ? "3 分钟滑动均值低于基准 25% 时轻提醒"
-                  : config.scene === "reading"
-                    ? "关闭键频提醒，只监测离座与滚动"
-                    : "完全关闭键鼠掉频提醒"}
-            </span>
-          </p>
-
-          {production && (
-            <div className="capture-ready">
-              <span className="capture-ready__dot" />
-              <div>
-                <b>本地记录已就绪</b>
-                <span>全局键鼠计数 · SQLite · 无网络请求</span>
-              </div>
-            </div>
+              <p className="start-hint">
+                <kbd>Alt</kbd>
+                <kbd>Shift</kbd>
+                <kbd>G</kbd>
+                鼠标穿透 · 专注时可随时打开主界面
+              </p>
+            </>
           )}
-
-          {!production && (
-          <div className="toggle-stack">
-            <div className="toggle-row">
-              <span className="toggle-row__icon">
-                <Icon name="camera" size={15} />
-              </span>
-              <div className="toggle-row__copy">
-                <b>桌面延时摄影</b>
-                <span>30 秒 / 帧 · 本地合成</span>
-              </div>
-              <Toggle
-                checked={config.timelapse}
-                onChange={(timelapse) => onChangeConfig({ timelapse })}
-                label="桌面延时摄影"
-              />
-            </div>
-            <div className="toggle-row">
-              <span className="toggle-row__icon">
-                <Icon name="posture" size={15} />
-              </span>
-              <div className="toggle-row__copy">
-                <b>实时坐姿监测</b>
-                <span>端侧推理 · 画面不落盘</span>
-              </div>
-              <Toggle
-                checked={config.posture}
-                onChange={(posture) => onChangeConfig({ posture })}
-                label="实时坐姿监测"
-              />
-            </div>
-          </div>
-          )}
-
-          <button className="start-btn" type="button" onClick={onStart}>
-            <span>开始学习</span>
-            <span className="start-btn__icon">
-              <Icon name="arrow-right" size={18} />
-            </span>
-          </button>
-          <p className="start-hint">
-            <kbd>Alt</kbd>
-            <kbd>Shift</kbd>
-            <kbd>G</kbd>
-            鼠标穿透 · 拖到边缘自动吸附
-          </p>
         </aside>
       </div>
 
@@ -514,8 +777,8 @@ export function Dashboard({
         <span className="privacy-note">
           <i className="privacy-dot" />
           {production
-            ? "数据仅存本机 SQLite · 无明文字符 · 无网络请求"
-            : "数据仅存本机 · 无明文字符 · 本地存储"}
+            ? "数据存本机 SQLite · Dropbox 可选同步纯统计与待办（不含视频）"
+            : "数据仅存本机 · 无明文字符 · 支持 Dropbox 脱敏数据同步"}
         </span>
         {!production && (
           <button type="button" onClick={onPreviewRecap}>
@@ -526,11 +789,36 @@ export function Dashboard({
         )}
       </footer>
 
-      {selectedDay && (
+      {resolvedSelectedDay && (
         <DayDetail
-          day={selectedDay}
+          day={resolvedSelectedDay}
+          days={days}
+          todos={todos}
           production={production}
+          onSelectDay={(next) => setSelectedDay(next)}
+          onOpenSessionRecap={(session) => {
+            setSelectedDay(null);
+            onOpenSessionRecap(session);
+          }}
+          onPlayTimelapse={(session) => setTimelapseSession(session)}
           onClose={() => setSelectedDay(null)}
+        />
+      )}
+
+      {timelapseSession && (
+        <TimelapseModal
+          sessionId={timelapseSession.id}
+          title={`${timelapseSession.dateKey} ${timelapseSession.start} · ${
+            sceneById(timelapseSession.scene).name
+          } 延时回放`}
+          fallbackFrames={
+            timelapseSession.timelapseFrames ||
+            Math.max(1, Math.round((timelapseSession.minutes * 60) / 30))
+          }
+          fallbackInterval={timelapseSession.timelapseInterval ?? 30}
+          isSample={!production}
+          onClose={() => setTimelapseSession(null)}
+          onToast={onToast}
         />
       )}
     </div>

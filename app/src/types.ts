@@ -15,6 +15,7 @@ export interface Session {
   id: string;
   dateKey: string;
   start: string;
+  startedAt?: number;
   minutes: number;
   planned: number;
   scene: SceneId;
@@ -24,6 +25,26 @@ export interface Session {
   cpm: number;
   posture: number;
   tag: string;
+  curve?: number[];
+  timelapsePath?: string;
+  timelapseFrames?: number;
+  timelapseInterval?: number;
+  updatedAt?: number;
+}
+
+export interface TodoItem {
+  id: string;
+  title: string;
+  note: string;
+  dateKey: string;
+  startMin?: number | null;
+  endMin?: number | null;
+  scene: SceneId;
+  done: boolean;
+  completedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+  deleted?: boolean;
 }
 
 export interface DayRecord {
@@ -57,6 +78,7 @@ export interface FocusConfig {
 
 export interface RecapData {
   id: string;
+  sessionId?: string;
   dateLabel: string;
   minutes: number;
   planned: number;
@@ -76,6 +98,8 @@ export interface RecapData {
   suggestion: string;
   timelapseFrames: number;
   timelapseSeconds: number;
+  timelapseInterval?: number;
+  hasTimelapse?: boolean;
   isSample?: boolean;
 }
 
