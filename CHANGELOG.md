@@ -6,6 +6,7 @@
 - Tauri 新增专注延时摄影和本地视频管理。
 - Tauri 新增 Dropbox 双向同步，可同步专注记录和待办；延时视频保存在本机。
 - Tauri 将 SQLite schema 升级到 2，保留已有专注记录。
+- Linux 发布统一使用 Tauri，移除 Electron 回退版及其打包流程。
 
 ## 1.1.0
 

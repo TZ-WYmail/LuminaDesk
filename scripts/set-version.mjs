@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 
 const root = new URL("../", import.meta.url);
-const jsonFiles = ["app/package.json", "desktop/package.json", "src-tauri/tauri.conf.json"];
+const jsonFiles = ["app/package.json", "src-tauri/tauri.conf.json"];
 const manifest = "src-tauri/Cargo.toml";
 const lockfile = "src-tauri/Cargo.lock";
 const manifestVersion = /(^\[package\]\r?\n[^[]*?^version\s*=\s*")([^"\r\n]+)(")/m;

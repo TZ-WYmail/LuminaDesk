@@ -1,5 +1,6 @@
 # QA 与验收清单
 
+> 历史记录。当前 Tauri 1.5.0 的构建、安装包与验收流程见[发布手册](RELEASE_MANUAL.md)。
 > 适用：`app/` 交互原型 + `desktop/` Electron 评审壳（Phase 0）  
 > 目标：保证桌面评审路径稳定、无控制台错误、视觉在常见窗口尺寸下不破版。  
 > 本轮人工审核请优先使用 [`QA_REVIEW.md`](QA_REVIEW.md) 的 Q1–Q8。

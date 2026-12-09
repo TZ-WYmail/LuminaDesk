@@ -39,22 +39,20 @@ tauri-cli 2.13.0
 ## Tauri 构建
 
 ```bash
-cd app && pnpm build
-cd ../src-tauri
-cargo tauri build --bundles deb
+pnpm --dir app install --frozen-lockfile
+cargo tauri build --bundles deb,appimage
 ```
 
 产物：
 
 ```text
-src-tauri/target/release/bundle/deb/LuminaDesk_1.1.0_amd64.deb  5.08 MiB
-src-tauri/target/release/luminadesk                             13 MB
+src-tauri/target/release/bundle/deb/LuminaDesk_1.5.0_amd64.deb
+src-tauri/target/release/bundle/appimage/LuminaDesk_1.5.0_amd64.AppImage
 ```
 
-安装后约 12.9 MB，满足 < 15MB 目标。详见 `docs/TAURI_MIGRATION.md`。
+验收版构建与产物校验见[发布手册](RELEASE_MANUAL.md)。
 
 ## 备注
 
 - 宿主仍使用 Wayland；Tauri 启动时设置 `GDK_BACKEND=x11`，与 `rdev` X11 钩子保持一致。
 - 系统 WebKitGTK 是 Tauri 运行依赖，不随 `.deb` 打包；AppImage 会打包，体积约 87MB。
-- Electron 1.1 保留为回退版本，产物在 `desktop/release/`。

@@ -1,5 +1,6 @@
 # LuminaDesk MVP 1.1 · 发布说明
 
+> 历史记录。当前 Tauri 1.5.0 的构建、安装包与验收流程见[发布手册](RELEASE_MANUAL.md)。
 > 版本：`1.1.0-mvp`  
 > 形态：Tauri 1.1 迁移版（推荐）+ Electron 1.1 回退版  
 > 产物：`src-tauri/target/release/bundle/deb/LuminaDesk_1.1.0_amd64.deb`（5.09MB）  

@@ -1,7 +1,7 @@
 # LuminaDesk 技术架构
 
 > 状态：目标架构（正式桌面端）  
-> 当前仓库：`app/` 为 React 交互原型，`desktop/` 为 Electron 桌面评审壳；两者都不申请任何系统权限。本文描述把原型落地为 Tauri 2.0 正式桌面应用的工程方案。
+> 当前仓库由 `app/` 的 React 前端和 `src-tauri/` 的 Tauri 桌面应用组成。本文记录桌面端的工程设计。
 
 ---
 
@@ -443,4 +443,4 @@ schema_migrations(version INTEGER PRIMARY KEY);
 
 ## 实现状态（2026-12-05）
 
-Tauri 1.1 已落地在 `src-tauri/`：Tauri 2.13 + rdev + rusqlite，deb 5.08MB，安装后约 12.9MB。Electron 1.1 保留为回退版本。未完成项见 `docs/TAURI_MIGRATION.md`。
+Tauri 1.1 已落地在 `src-tauri/`：Tauri 2.13 + rdev + rusqlite，deb 5.08MB，安装后约 12.9MB。当前构建与验收流程见[发布手册](RELEASE_MANUAL.md)。

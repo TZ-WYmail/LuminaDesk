@@ -8,9 +8,7 @@ runs:
       with:
         node-version-file: .nvmrc
         cache: pnpm
-        cache-dependency-path: |
-          app/pnpm-lock.yaml
-          desktop/pnpm-lock.yaml
+        cache-dependency-path: app/pnpm-lock.yaml
     - uses: dtolnay/rust-toolchain@stable
     - uses: Swatinem/rust-cache@v2
       with:

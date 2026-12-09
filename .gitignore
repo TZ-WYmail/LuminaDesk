@@ -7,8 +7,6 @@ app/dist-staging/
 .DS_Store
 /src-tauri/target/
 /src-tauri/gen/
-/desktop/release/
-/desktop/release-staging/
 
 # Local settings and secrets
 *.local

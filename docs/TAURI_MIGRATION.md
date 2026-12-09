@@ -1,5 +1,6 @@
 # Tauri 迁移记录（MVP 1.1）
 
+> 历史记录。当前 Tauri 1.5.0 的构建、安装包与验收流程见[发布手册](RELEASE_MANUAL.md)。
 > 状态：**可运行迁移版**（2026-12-05）  
 > 主产物：`src-tauri/target/release/bundle/deb/LuminaDesk_1.1.0_amd64.deb`  
 > 包大小：**5.09 MiB**（安装后约 **12.9 MB**）  

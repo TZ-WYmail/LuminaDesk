@@ -49,14 +49,12 @@ jobs:
       - name: Install dependencies
         run: |
           pnpm --dir app install --frozen-lockfile
-          pnpm --dir desktop install --frozen-lockfile
           cargo install tauri-cli --version 2.13.0 --locked
       - name: Build production packages
         env:
           LUMINA_ENV: production
         run: |
           cargo tauri build --ci --bundles deb,appimage -- --locked
-          pnpm --dir desktop dist:linux
       - name: Collect and verify release assets
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}

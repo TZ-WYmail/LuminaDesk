@@ -18,11 +18,9 @@ case "$channel" in
   production)
     copy_bundle "LuminaDesk_${version}_amd64.deb" "$bundle_dir/deb/LuminaDesk_${version}_amd64.deb"
     copy_bundle "LuminaDesk_${version}_amd64.AppImage" "$bundle_dir/appimage/LuminaDesk_${version}_amd64.AppImage"
-    copy_bundle "LuminaDesk-Electron_${version}_amd64.AppImage" "desktop/release/LuminaDesk-$version-x86_64.AppImage"
     ;;
   staging)
     copy_bundle "LuminaDesk-Staging_${version}_amd64.AppImage" "$bundle_dir/appimage/LuminaDesk Staging_${version}_amd64.AppImage"
-    copy_bundle "LuminaDesk-Staging-Electron_${version}_amd64.AppImage" "desktop/release-staging/LuminaDesk-Staging-$version-x86_64.AppImage"
     ;;
   *)
     echo "Unknown release channel: $channel" >&2

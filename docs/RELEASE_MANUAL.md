@@ -1,6 +1,6 @@
 # LuminaDesk 远程发布与环境隔离手册
 
-适用于 LuminaDesk 1.1 起的 Tauri 主版本和 Electron 回退版。源码保存在 Git；安装包和校验和通过 GitHub Actions 与 Releases 分发。
+适用于 LuminaDesk 1.5 起的 Tauri 桌面版。源码保存在 Git；安装包和校验和通过 GitHub Actions 与 Releases 分发。
 
 ## 分支与远程设置
 
@@ -20,9 +20,9 @@ GitHub 仓库设置使用以下规则：
 | 验收 | `com.luminadesk.desktop.staging` | `LuminaDesk-Staging/` | `luminadesk-staging.sqlite` | `Alt+Shift+S` |
 | 生产 | `com.luminadesk.desktop` | `LuminaDesk/` | `luminadesk.sqlite` | `Alt+Shift+G` |
 
-Linux 上，数据目录位于 `XDG_CONFIG_HOME`，默认是 `~/.config`。窗口布局、专注配置和恢复记录按环境保存。WebKit 和 Electron 的前端存储及单实例锁也按环境隔离。Tauri 从编译进应用的配置选择环境，构建期间提供的 `LUMINA_ENV` 必须和 App ID 一致。Electron 安装包使用打包时的环境；源码启动默认使用开发环境，可用 `LUMINA_ENV` 显式选择。
+Linux 上，数据目录位于 `XDG_CONFIG_HOME`，默认是 `~/.config`。窗口布局、专注配置和恢复记录按环境保存。WebKit 前端存储及应用单实例锁也按环境隔离。Tauri 从编译进应用的配置选择环境，构建期间提供的 `LUMINA_ENV` 必须和 App ID 一致。
 
-开发、验收和生产可同时运行。同一个环境切换 Tauri 或 Electron 时，先退出当前应用，两者使用同一 SQLite 文件。验收环境使用匿名或合成数据。首次打开旧库时，应用原地登记 SQLite `PRAGMA user_version = 1`，保留现有会话。
+开发、验收和生产可同时运行。验收环境使用匿名或合成数据。首次打开旧库时，应用原地迁移至 SQLite schema 2，保留现有会话。
 
 ## 本地构建与验证
 
@@ -30,7 +30,6 @@ Linux 上，数据目录位于 `XDG_CONFIG_HOME`，默认是 `~/.config`。窗�
 
 ```bash
 pnpm --dir app install --frozen-lockfile
-pnpm --dir desktop install --frozen-lockfile
 cargo install tauri-cli --version 2.13.0 --locked
 
 # 浏览器开发，或另选下方的 Tauri 开发命令
@@ -39,37 +38,31 @@ pnpm --dir app dev
 # Tauri 开发会启动自己的 Vite 服务
 cargo tauri dev --config src-tauri/tauri.dev.conf.json
 
-# Electron 本地开发
-pnpm --dir app build:dev
-desktop/launch.sh
-
 version="$(node scripts/set-version.mjs --check)"
 
 # 验收版，收集后再构建正式版。校验输出目录须为新目录
 cargo tauri build --ci --config src-tauri/tauri.staging.conf.json --bundles appimage -- --locked
-pnpm --dir desktop dist:staging
 bash scripts/collect-release-assets.sh staging "$version" src-tauri/target/release/bundle /tmp/lumina-staging
 
 # 正式包的本地验证构建
 cargo tauri build --ci --bundles deb,appimage -- --locked
-pnpm --dir desktop dist:linux
 bash scripts/collect-release-assets.sh production "$version" src-tauri/target/release/bundle /tmp/lumina-production
 ```
 
-Staging 使用 AppImage。GitHub Actions 在 PR、`main` 或短分支推送及手动触发时上传 `lumina-staging` artifact。其文件包括两个 AppImage 和 `SHA256SUMS`。也可推送 `v1.2.0-beta.1` 这类预发布标签生成 Staging artifact。AppImage 在缺少 FUSE 的机器上可以用 `--appimage-extract-and-run` 启动。
+Staging 使用 AppImage。GitHub Actions 在 PR、`main` 或短分支推送及手动触发时上传 `lumina-staging` artifact。其文件包括 Tauri AppImage 和 `SHA256SUMS`。也可推送 `v1.6.0-beta.1` 这类预发布标签生成 Staging artifact。AppImage 在缺少 FUSE 的机器上可以用 `--appimage-extract-and-run` 启动。
 
 ## 正式发布
 
-1. 用 `node scripts/set-version.mjs 1.2.0` 更新两份 package.json、Tauri 配置、Cargo.toml 和 Cargo.lock。运行 `node scripts/set-version.mjs --check` 确认版本一致。
+1. 用 `node scripts/set-version.mjs 1.6.0` 更新前端 package.json、Tauri 配置、Cargo.toml 和 Cargo.lock。运行 `node scripts/set-version.mjs --check` 确认版本一致。
 2. 补充 `CHANGELOG.md`，提交版本 PR。确认 CI 通过并完成下方 Staging 验收后合并。
 3. 从 SSH 同步 `main`，在已合并的版本提交上创建并推送 annotated tag。正式标签使用 `vMAJOR.MINOR.PATCH`。
 
    ```bash
    git switch main
    git pull --ff-only origin main
-   node scripts/set-version.mjs --check 1.2.0
-   git tag -a v1.2.0 -m "LuminaDesk 1.2.0"
-   git push origin refs/tags/v1.2.0
+   node scripts/set-version.mjs --check 1.6.0
+   git tag -a v1.6.0 -m "LuminaDesk 1.6.0"
+   git push origin refs/tags/v1.6.0
    ```
 
 4. GitHub Actions 验证版本源一致、标签是 annotated tag 且提交属于 `origin/main`，然后从该提交构建安装包。发布作业通过 `production` Environment 创建草稿。
@@ -80,7 +73,6 @@ Staging 使用 AppImage。GitHub Actions 在 PR、`main` 或短分支推送及�
 
 - `LuminaDesk_<version>_amd64.deb`
 - `LuminaDesk_<version>_amd64.AppImage`
-- `LuminaDesk-Electron_<version>_amd64.AppImage`
 - `SHA256SUMS`
 
 发布标签及同名资产保持不变。问题版本用新的 PATCH 版本修复。如果上传中断并留下不完整的草稿，从同一次 workflow 下载原始 artifact，校验后补齐缺失文件。
