@@ -1,9 +1,15 @@
 use crate::store::{self, Session, TodoItem};
+use gdk_pixbuf::gio::{prelude::ProxyResolverExt, Cancellable, ProxyResolver};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const DROPBOX_TOKEN_URL: &str = "https://api.dropboxapi.com/oauth2/token";
+const DROPBOX_DOWNLOAD_URL: &str = "https://content.dropboxapi.com/2/files/download";
+const DROPBOX_UPLOAD_URL: &str = "https://content.dropboxapi.com/2/files/upload";
 
 fn default_mode() -> String {
     "dropbox_api".into()
@@ -150,6 +156,75 @@ pub struct SyncResult {
     pub message: String,
 }
 
+pub struct PkceExchange {
+    credentials: (String, String), // (app key, verifier)
+    code: String,
+}
+
+pub struct DropboxTokens {
+    access_token: String,
+    refresh_token: String,
+    expires_in: i64,
+}
+
+impl PkceExchange {
+    pub fn request_tokens(&self) -> Result<DropboxTokens, String> {
+        let body = format!(
+            "code={}&grant_type=authorization_code&client_id={}&code_verifier={}",
+            url_encode(&self.code),
+            url_encode(&self.credentials.0),
+            url_encode(&self.credentials.1),
+        );
+        let output = dropbox_curl(DROPBOX_TOKEN_URL, "20")?
+            .args([
+                "-X",
+                "POST",
+                "-H",
+                "Content-Type: application/x-www-form-urlencoded",
+                "--data-raw",
+                &body,
+            ])
+            .output()
+            .map_err(|e| format!("无法调用 curl: {e}"))?;
+
+        if output.status.code() == Some(28) {
+            return Err("连接 Dropbox 授权服务超时，请确认系统代理可用后重试。".into());
+        }
+        if !output.status.success() {
+            return Err(format!(
+                "Dropbox 换取令牌失败: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|_| "Dropbox 返回了无效的响应格式".to_string())?;
+        if let Some(err_desc) = json.get("error_description").and_then(|v| v.as_str()) {
+            return Err(format!("Dropbox 授权错误: {err_desc}"));
+        }
+        let access_token = json
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| "未返回 access_token，请检查授权码是否过期".to_string())?;
+        let refresh_token = json
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let expires_in = json
+            .get("expires_in")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(14_000)
+            .max(0);
+
+        Ok(DropboxTokens {
+            access_token: access_token.to_string(),
+            refresh_token: refresh_token.to_string(),
+            expires_in,
+        })
+    }
+}
+
 pub struct SyncManager {
     pub config: SyncConfig,
     pending_pkce: Option<(String, String)>, // (app_key, verifier)
@@ -185,20 +260,29 @@ impl SyncManager {
         }
         if let Some(mode) = patch.mode {
             if mode == "dropbox_api" || mode == "dropbox_folder" {
+                if mode != self.config.mode {
+                    self.pending_pkce = None;
+                }
                 self.config.mode = mode;
             }
         }
         if let Some(app_key) = patch.app_key {
-            self.config.app_key = app_key.trim().to_string();
+            let app_key = app_key.trim();
+            if app_key != self.config.app_key {
+                self.pending_pkce = None;
+                self.config.app_key = app_key.to_string();
+            }
         }
         if let Some(token) = patch.access_token {
             let trimmed = token.trim();
             if !trimmed.is_empty() {
                 self.config.access_token = trimmed.to_string();
                 self.config.token_expires_at = 0;
+                self.pending_pkce = None;
             }
         }
         if patch.clear_auth.unwrap_or(false) {
+            self.pending_pkce = None;
             self.config.access_token.clear();
             self.config.refresh_token.clear();
             self.config.token_expires_at = 0;
@@ -224,7 +308,7 @@ impl SyncManager {
         if clean_key.is_empty() {
             return Err("请先填写 Dropbox App Key".into());
         }
-        let verifier = generate_code_verifier();
+        let verifier = generate_code_verifier()?;
         let challenge = pkce_s256_challenge(&verifier);
         let auth_url = format!(
             "https://www.dropbox.com/oauth2/authorize?client_id={}&response_type=code&token_access_type=offline&code_challenge={}&code_challenge_method=S256",
@@ -236,107 +320,111 @@ impl SyncManager {
         Ok(PkceStartResult { auth_url, verifier })
     }
 
-    pub fn finish_pkce(
-        &mut self,
-        data_dir: &Path,
+    pub fn prepare_pkce_exchange(
+        &self,
         code: &str,
         explicit_verifier: Option<&str>,
-    ) -> Result<SyncConfigPublic, String> {
-        let clean_code = code.trim();
-        if clean_code.is_empty() {
+    ) -> Result<PkceExchange, String> {
+        let code = code.trim();
+        if code.is_empty() {
             return Err("请输入从 Dropbox 页面复制的授权码".into());
         }
-        let (app_key, verifier) = match (&self.pending_pkce, explicit_verifier) {
-            (_, Some(v)) if !v.trim().is_empty() => (self.config.app_key.clone(), v.trim().to_string()),
-            (Some((k, v)), _) => (k.clone(), v.clone()),
-            _ => return Err("请先点击「生成授权链接」再粘贴授权码".into()),
-        };
-        if app_key.trim().is_empty() {
-            return Err("缺少 Dropbox App Key".into());
+        let credentials = self
+            .pending_pkce
+            .as_ref()
+            .filter(|(_, verifier)| {
+                explicit_verifier
+                    .map(|provided| provided.trim() == verifier)
+                    .unwrap_or(true)
+            })
+            .ok_or_else(|| "请先点击「打开浏览器获取授权码」以生成新的授权链接".to_string())?;
+
+        Ok(PkceExchange {
+            credentials: credentials.clone(),
+            code: code.to_string(),
+        })
+    }
+
+    pub fn complete_pkce_exchange(
+        &mut self,
+        data_dir: &Path,
+        exchange: PkceExchange,
+        tokens: DropboxTokens,
+    ) -> Result<SyncConfigPublic, String> {
+        if self.pending_pkce.as_ref() != Some(&exchange.credentials) {
+            return Err("Dropbox 授权设置已更改，请重新获取授权码".into());
         }
 
-        let body = format!(
-            "code={}&grant_type=authorization_code&client_id={}&code_verifier={}",
-            url_encode(clean_code),
-            url_encode(&app_key),
-            url_encode(&verifier),
-        );
-        let output = Command::new("curl")
-            .args([
-                "-sS",
-                "--max-time",
-                "20",
-                "-X",
-                "POST",
-                "https://api.dropboxapi.com/oauth2/token",
-                "-H",
-                "Content-Type: application/x-www-form-urlencoded",
-                "--data-raw",
-                &body,
-            ])
-            .output()
-            .map_err(|e| format!("无法调用 curl: {e}"))?;
+        let mut next = self.config.clone();
+        next.app_key = exchange.credentials.0;
+        next.access_token = tokens.access_token;
+        next.refresh_token = tokens.refresh_token;
+        next.token_expires_at = store::now_millis()
+            .saturating_add(tokens.expires_in.saturating_mul(1000));
+        next.enabled = true;
+        next.mode = "dropbox_api".into();
 
-        if !output.status.success() {
-            return Err(format!(
-                "Dropbox 换取令牌失败: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| "Dropbox 返回了无效的响应格式".to_string())?;
-        if let Some(err_desc) = json.get("error_description").and_then(|v| v.as_str()) {
-            return Err(format!("Dropbox 授权错误: {err_desc}"));
-        }
-        let access_token = json
-            .get("access_token")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "未返回 access_token，请检查授权码是否过期".to_string())?;
-        let refresh_token = json
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let expires_in = json
-            .get("expires_in")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(14_000);
-
-        self.config.app_key = app_key;
-        self.config.access_token = access_token.to_string();
-        if !refresh_token.is_empty() {
-            self.config.refresh_token = refresh_token.to_string();
-        }
-        self.config.token_expires_at = store::now_millis() + expires_in * 1000;
-        self.config.enabled = true;
-        self.config.mode = "dropbox_api".into();
+        let json = serde_json::to_vec_pretty(&next).map_err(|error| error.to_string())?;
+        fs::write(config_file_path(data_dir), json)
+            .map_err(|error| format!("无法保存 Dropbox 授权凭证: {error}"))?;
+        self.config = next;
         self.pending_pkce = None;
-        self.save(data_dir);
-
         Ok(SyncConfigPublic::from(&self.config))
     }
 
-    fn ensure_valid_token(&mut self, data_dir: &Path) -> Result<String, String> {
+    pub fn record_sync_result(
+        &mut self,
+        data_dir: &Path,
+        working: &SyncConfig,
+        result: &Result<SyncResult, String>,
+    ) {
+        if working.mode == "dropbox_api" {
+            self.config.access_token.clone_from(&working.access_token);
+            self.config.token_expires_at = working.token_expires_at;
+        }
+        match result {
+            Ok(completed) => {
+                self.config.last_sync_at = Some(completed.synced_at);
+                self.config.last_sync_status = Some(completed.message.clone());
+            }
+            Err(error) => self.config.last_sync_status = Some(format!("同步失败：{error}")),
+        }
+        self.save(data_dir);
+    }
+}
+
+impl SyncConfig {
+    pub fn matches_sync_target(&self, original: &Self) -> bool {
+        self.enabled == original.enabled
+            && self.mode == original.mode
+            && if self.mode == "dropbox_folder" {
+                self.local_folder == original.local_folder
+            } else {
+                self.remote_path == original.remote_path
+                    && self.app_key == original.app_key
+                    && self.access_token == original.access_token
+                    && self.refresh_token == original.refresh_token
+                    && self.token_expires_at == original.token_expires_at
+            }
+    }
+
+    fn ensure_valid_token(&mut self) -> Result<String, String> {
         let now = store::now_millis();
-        let needs_refresh = !self.config.refresh_token.is_empty()
-            && !self.config.app_key.is_empty()
-            && (self.config.access_token.is_empty()
-                || (self.config.token_expires_at > 0 && now >= self.config.token_expires_at - 60_000));
+        let needs_refresh = !self.refresh_token.is_empty()
+            && !self.app_key.is_empty()
+            && (self.access_token.is_empty()
+                || (self.token_expires_at > 0 && now >= self.token_expires_at - 60_000));
 
         if needs_refresh {
             let body = format!(
                 "grant_type=refresh_token&refresh_token={}&client_id={}",
-                url_encode(&self.config.refresh_token),
-                url_encode(&self.config.app_key),
+                url_encode(&self.refresh_token),
+                url_encode(&self.app_key),
             );
-            let output = Command::new("curl")
+            let output = dropbox_curl(DROPBOX_TOKEN_URL, "20")?
                 .args([
-                    "-sS",
-                    "--max-time",
-                    "20",
                     "-X",
                     "POST",
-                    "https://api.dropboxapi.com/oauth2/token",
                     "-H",
                     "Content-Type: application/x-www-form-urlencoded",
                     "--data-raw",
@@ -344,48 +432,48 @@ impl SyncManager {
                 ])
                 .output()
                 .map_err(|e| format!("刷新令牌失败: {e}"))?;
+            check_sync_curl(&output, "刷新令牌")?;
             let json: serde_json::Value = serde_json::from_slice(&output.stdout)
                 .map_err(|_| "Dropbox 令牌刷新响应解析失败".to_string())?;
             if let Some(err) = json.get("error_description").and_then(|v| v.as_str()) {
                 return Err(format!("Dropbox 刷新令牌失败: {err}"));
             }
-            if let Some(tok) = json.get("access_token").and_then(|v| v.as_str()) {
-                let expires_in = json.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(14_000);
-                self.config.access_token = tok.to_string();
-                self.config.token_expires_at = store::now_millis() + expires_in * 1000;
-                self.save(data_dir);
-            }
+            let token = json.get("access_token")
+                .and_then(|value| value.as_str())
+                .filter(|token| !token.is_empty())
+                .ok_or_else(|| "Dropbox 未返回新令牌，请重新授权".to_string())?;
+            let expires_in = json.get("expires_in").and_then(|value| value.as_i64()).unwrap_or(14_000);
+            self.access_token = token.to_string();
+            self.token_expires_at = store::now_millis()
+                .saturating_add(expires_in.max(0).saturating_mul(1000));
         }
 
-        if self.config.access_token.trim().is_empty() {
+        if self.access_token.trim().is_empty() {
             return Err("尚未完成 Dropbox 授权或未填写访问令牌".into());
         }
-        Ok(self.config.access_token.clone())
+        Ok(self.access_token.clone())
     }
 
-    pub fn sync_now(&mut self, data_dir: &Path, conn: &mut Connection) -> Result<SyncResult, String> {
-        let result = if self.config.mode == "dropbox_folder" {
-            self.sync_via_local_folder(conn)
+    pub fn sync_now(
+        &mut self,
+        data_dir: &Path,
+        conn: &mut Connection,
+        check_current: impl Fn() -> Result<(), String>,
+    ) -> Result<SyncResult, String> {
+        check_current()?;
+        if self.mode == "dropbox_folder" {
+            self.sync_via_local_folder(conn, &check_current)
         } else {
-            self.sync_via_dropbox_api(data_dir, conn)
-        };
-
-        match &result {
-            Ok(ok_res) => {
-                self.config.last_sync_at = Some(ok_res.synced_at);
-                self.config.last_sync_status = Some(ok_res.message.clone());
-                self.save(data_dir);
-            }
-            Err(err) => {
-                self.config.last_sync_status = Some(format!("同步失败：{err}"));
-                self.save(data_dir);
-            }
+            self.sync_via_dropbox_api(data_dir, conn, &check_current)
         }
-        result
     }
 
-    fn sync_via_local_folder(&self, conn: &mut Connection) -> Result<SyncResult, String> {
-        let folder = expand_tilde(&self.config.local_folder);
+    fn sync_via_local_folder(
+        &self,
+        conn: &mut Connection,
+        check_current: &impl Fn() -> Result<(), String>,
+    ) -> Result<SyncResult, String> {
+        let folder = expand_tilde(&self.local_folder);
         fs::create_dir_all(&folder)
             .map_err(|e| format!("无法访问本地同步目录 {}: {e}", folder.display()))?;
         let file_path = folder.join("luminadesk-sync.json");
@@ -401,13 +489,15 @@ impl SyncManager {
             None
         };
 
+        check_current()?;
         let (pulled_sessions, pulled_todos) = if let Some(bundle) = &remote_bundle {
             store::merge_sync_data(conn, &bundle.sessions, &bundle.todos)?
         } else {
             (0, 0)
         };
 
-        let (merged_bundle, payload) = build_clean_export_bundle(&self.config.device_id, conn)?;
+        let (merged_bundle, payload) = build_clean_export_bundle(&self.device_id, conn)?;
+        check_current()?;
         let tmp_path = folder.join(".luminadesk-sync.json.tmp");
         fs::write(&tmp_path, &payload).map_err(|e| format!("写入同步文件失败: {e}"))?;
         fs::rename(&tmp_path, &file_path).map_err(|e| format!("原子更新同步文件失败: {e}"))?;
@@ -433,27 +523,25 @@ impl SyncManager {
         &mut self,
         data_dir: &Path,
         conn: &mut Connection,
+        check_current: &impl Fn() -> Result<(), String>,
     ) -> Result<SyncResult, String> {
-        let token = self.ensure_valid_token(data_dir)?;
-        let remote_path = normalize_dropbox_path(&self.config.remote_path);
+        let token = self.ensure_valid_token()?;
+        check_current()?;
+        let remote_path = normalize_dropbox_path(&self.remote_path);
 
         // 1. Download remote bundle if it already exists
         let dl_arg = serde_json::json!({ "path": remote_path }).to_string();
         let tmp_dl = data_dir.join(".dropbox-download.tmp");
         let _ = fs::remove_file(&tmp_dl);
 
-        let dl_out = Command::new("curl")
+        let dl_out = dropbox_curl(DROPBOX_DOWNLOAD_URL, "25")?
             .args([
-                "-sS",
-                "--max-time",
-                "25",
                 "-o",
                 tmp_dl.to_str().unwrap_or("/tmp/lumina-dbx-dl.tmp"),
                 "-w",
                 "%{http_code}",
                 "-X",
                 "POST",
-                "https://content.dropboxapi.com/2/files/download",
                 "-H",
                 &format!("Authorization: Bearer {token}"),
                 "-H",
@@ -465,6 +553,7 @@ impl SyncManager {
         let status_code = String::from_utf8_lossy(&dl_out.stdout).trim().to_string();
         let body_bytes = fs::read(&tmp_dl).unwrap_or_default();
         let _ = fs::remove_file(&tmp_dl);
+        check_sync_curl(&dl_out, "下载")?;
 
         let remote_bundle: Option<SyncBundle> = if status_code == "200" {
             Some(
@@ -489,6 +578,7 @@ impl SyncManager {
         };
 
         // 2. Merge remote into local SQLite
+        check_current()?;
         let (pulled_sessions, pulled_todos) = if let Some(bundle) = &remote_bundle {
             store::merge_sync_data(conn, &bundle.sessions, &bundle.todos)?
         } else {
@@ -496,7 +586,9 @@ impl SyncManager {
         };
 
         // 3. Build clean export bundle (video paths strictly stripped!) and upload
-        let (merged_bundle, payload) = build_clean_export_bundle(&self.config.device_id, conn)?;
+        let (merged_bundle, payload) = build_clean_export_bundle(&self.device_id, conn)?;
+        check_current()?;
+        let mut upload = dropbox_curl(DROPBOX_UPLOAD_URL, "25")?;
         let tmp_up = data_dir.join(".dropbox-upload.tmp");
         fs::write(&tmp_up, &payload).map_err(|e| e.to_string())?;
 
@@ -508,16 +600,12 @@ impl SyncManager {
         })
         .to_string();
 
-        let up_out = Command::new("curl")
+        let up_out = upload
             .args([
-                "-sS",
-                "--max-time",
-                "25",
                 "-w",
                 "\n%{http_code}",
                 "-X",
                 "POST",
-                "https://content.dropboxapi.com/2/files/upload",
                 "-H",
                 &format!("Authorization: Bearer {token}"),
                 "-H",
@@ -528,8 +616,10 @@ impl SyncManager {
                 &format!("@{}", tmp_up.display()),
             ])
             .output()
-            .map_err(|e| format!("Dropbox 上传请求失败: {e}"))?;
+            .map_err(|e| format!("Dropbox 上传请求失败: {e}"));
         let _ = fs::remove_file(&tmp_up);
+        let up_out = up_out?;
+        check_sync_curl(&up_out, "上传")?;
 
         let up_text = String::from_utf8_lossy(&up_out.stdout);
         let mut lines: Vec<&str> = up_text.lines().collect();
@@ -542,20 +632,70 @@ impl SyncManager {
         }
 
         let active_todos = merged_bundle.todos.iter().filter(|t| !t.deleted).count();
+        let download_summary = if pulled_sessions == 0 && pulled_todos == 0 {
+            "本次没有需要从云端合并到本机的变更。".to_string()
+        } else {
+            format!("本次从云端合并到本机的变更涉及 {pulled_sessions} 段专注记录和 {pulled_todos} 项待办。")
+        };
+        let total_sessions = merged_bundle.sessions.len();
         let message = format!(
-            "Dropbox 云端同步成功 · 合并 +{} 段学习 / +{} 项待办（不含视频）",
-            pulled_sessions, pulled_todos
+            "Dropbox 同步成功。{download_summary}已上传合并后的同步文件，其中有 {total_sessions} 段专注记录和 {active_todos} 项未删除待办。录像保存在本机。"
         );
         Ok(SyncResult {
             ok: true,
             synced_at: merged_bundle.synced_at,
             pulled_sessions,
             pulled_todos,
-            total_sessions: merged_bundle.sessions.len(),
+            total_sessions,
             total_todos: active_todos,
             payload_bytes: payload.len(),
             message,
         })
+    }
+}
+
+fn dropbox_curl(url: &str, max_time: &str) -> Result<Command, String> {
+    let mut curl = Command::new("curl");
+    curl.args(["-q", "-sS", "--connect-timeout", "8", "--max-time", max_time, url]);
+
+    // Desktop launchers do not usually inherit proxy variables from the user's shell.
+    // Let curl handle explicit HTTPS proxies and NO_PROXY; otherwise use the desktop resolver.
+    let explicit_proxy = ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if !explicit_proxy {
+        let routes = ProxyResolver::default()
+            .lookup(url, None::<&Cancellable>)
+            .map_err(|error| format!("无法读取 Dropbox 的系统代理设置: {error}"))?;
+        for route in routes {
+            let route = route.as_str();
+            if route == "direct://" {
+                break;
+            }
+            if let Some(address) = route.strip_prefix("socks://") {
+                curl.env("https_proxy", format!("socks5h://{address}"));
+                break;
+            }
+            if ["http://", "https://", "socks4://", "socks4a://", "socks5://", "socks5h://"]
+                .iter()
+                .any(|scheme| route.starts_with(scheme))
+            {
+                curl.env("https_proxy", route);
+                break;
+            }
+        }
+    }
+    Ok(curl)
+}
+
+fn check_sync_curl(output: &std::process::Output, stage: &str) -> Result<(), String> {
+    if output.status.success() {
+        Ok(())
+    } else if output.status.code() == Some(28) {
+        Err(format!("Dropbox {stage}超时，请检查网络后重试"))
+    } else {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        Err(format!("Dropbox {stage}失败: {}", detail.trim()))
     }
 }
 
@@ -630,23 +770,17 @@ fn url_encode(input: &str) -> String {
     out
 }
 
-fn generate_code_verifier() -> String {
-    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut seed_bytes = [0u8; 64];
-    if let Ok(urandom) = fs::read("/dev/urandom") {
-        for (i, b) in urandom.into_iter().take(64).enumerate() {
-            seed_bytes[i] = b;
-        }
-    }
-    let fallback_seed = store::now_millis() as u64 ^ (std::process::id() as u64 * 0x9e37_79b9);
-    let mut state = fallback_seed;
-    let mut out = String::with_capacity(64);
-    for (idx, byte) in seed_bytes.iter().enumerate() {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let mixed = (*byte as usize) ^ ((state >> ((idx % 6) * 8)) as usize);
-        out.push(CHARSET[mixed % CHARSET.len()] as char);
-    }
-    out
+fn generate_code_verifier() -> Result<String, String> {
+    const CHARSET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut bytes = [0u8; 64];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|error| format!("无法生成 Dropbox 授权所需的随机数据: {error}"))?;
+
+    Ok(bytes
+        .into_iter()
+        .map(|byte| CHARSET[usize::from(byte & 63)] as char)
+        .collect())
 }
 
 pub fn pkce_s256_challenge(verifier: &str) -> String {
@@ -763,6 +897,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn starts_dropbox_pkce_with_a_fresh_verifier() {
+        let mut manager = SyncManager::load(Path::new("/dev/null"));
+        let first = manager.start_pkce("example-key").unwrap();
+        let second = manager.start_pkce("example-key").unwrap();
+
+        assert_ne!(first.verifier, second.verifier);
+        assert_eq!(second.verifier.len(), 64);
+        assert!(second.verifier.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')));
+        assert!(second.auth_url.starts_with("https://www.dropbox.com/oauth2/authorize?client_id=example-key&"));
+        assert!(second.auth_url.contains(&format!(
+            "&code_challenge={}&code_challenge_method=S256",
+            pkce_s256_challenge(&second.verifier)
+        )));
+        assert_eq!(manager.pending_pkce, Some(("example-key".into(), second.verifier)));
+    }
+
+    #[test]
     fn rfc7636_pkce_s256_test_vector() {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         assert_eq!(
@@ -844,7 +995,7 @@ mod tests {
                 auto_sync_on_finish: Some(true),
             },
         );
-        let res_a1 = sync_a.sync_now(&db_a_dir, &mut conn_a).unwrap();
+        let res_a1 = sync_a.config.sync_now(&db_a_dir, &mut conn_a, || Ok(())).unwrap();
         assert!(res_a1.ok);
 
         // Ensure synced file on disk contains ZERO reference to video.mp4
@@ -865,11 +1016,11 @@ mod tests {
                 auto_sync_on_finish: Some(true),
             },
         );
-        let res_b = sync_b.sync_now(&db_b_dir, &mut conn_b).unwrap();
+        let res_b = sync_b.config.sync_now(&db_b_dir, &mut conn_b, || Ok(())).unwrap();
         assert_eq!(res_b.pulled_sessions, 1);
 
         // Device A syncs again and pulls Device B's todo while keeping its local timelapse_path
-        let res_a2 = sync_a.sync_now(&db_a_dir, &mut conn_a).unwrap();
+        let res_a2 = sync_a.config.sync_now(&db_a_dir, &mut conn_a, || Ok(())).unwrap();
         assert_eq!(res_a2.pulled_todos, 1);
         let a_sessions = store::list_sessions(&conn_a).unwrap();
         assert_eq!(

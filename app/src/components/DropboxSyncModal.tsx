@@ -129,9 +129,9 @@ export function DropboxSyncModal({
     return next;
   };
 
-  const openExternal = (url: string) => {
+  const openExternal = async (url: string) => {
     if (api?.openExternalUrl) {
-      void api.openExternalUrl(url);
+      await api.openExternalUrl(url);
     } else {
       window.open(url, "_blank", "noopener,noreferrer");
     }
@@ -151,18 +151,26 @@ export function DropboxSyncModal({
     try {
       await applyPatch({ appKey: trimmedKey, mode: "dropbox_api" });
       if (api?.startDropboxAuth) {
-        const res = await api.startDropboxAuth(trimmedKey, true);
+        const res = await api.startDropboxAuth(trimmedKey, false);
         setPkceInfo(res);
-        setStatusBanner({
-          tone: "info",
-          text: "已在浏览器打开 Dropbox 授权页，请点击 Allow 并将授权码粘贴到第 2 步。",
-        });
+        try {
+          await openExternal(res.authUrl);
+          setStatusBanner({
+            tone: "info",
+            text: "已在浏览器打开 Dropbox 授权页，请点击 Allow 并将授权码粘贴到第 2 步。",
+          });
+        } catch {
+          setStatusBanner({
+            tone: "err",
+            text: "无法打开默认浏览器。请点击「复制授权链接」，再手动用浏览器打开。",
+          });
+        }
       } else {
         const fakeUrl = `https://www.dropbox.com/oauth2/authorize?client_id=${encodeURIComponent(
           trimmedKey,
         )}&response_type=code&token_access_type=offline`;
         setPkceInfo({ authUrl: fakeUrl, verifier: "preview-verifier" });
-        openExternal(fakeUrl);
+        await openExternal(fakeUrl);
         setStatusBanner({
           tone: "info",
           text: "已生成 OAuth2 PKCE 授权链接，请在浏览器点击 Allow 后复制授权码。",
@@ -185,19 +193,19 @@ export function DropboxSyncModal({
       return;
     }
     setBusy(true);
-    setStatusBanner(null);
+    setStatusBanner({ tone: "info", text: "正在连接 Dropbox 并验证授权码…" });
     try {
-      if (api?.finishDropboxAuth) {
-        const updated = await api.finishDropboxAuth(code, pkceInfo?.verifier);
-        syncFromConfig(updated);
-      } else {
-        await applyPatch({ accessToken: code, enabled: true });
-      }
+      const updated = api?.finishDropboxAuth
+        ? await api.finishDropboxAuth(code, pkceInfo?.verifier)
+        : await applyPatch({ accessToken: code, enabled: true });
+      syncFromConfig(updated);
       setAuthCode("");
       setPkceInfo(null);
       setStatusBanner({
         tone: "ok",
-        text: "Dropbox 账号绑定成功！已获取长期离线凭证，现在可以点击「立即同步」。",
+        text: updated.hasRefreshToken
+          ? "Dropbox 账号绑定成功。已获取长期离线凭证，可以点击「立即同步」。"
+          : "Dropbox 账号绑定成功。可以点击「立即同步」。",
       });
       onToast("Dropbox 授权绑定成功");
     } catch (err) {
@@ -228,7 +236,7 @@ export function DropboxSyncModal({
 
   const handleSyncNow = async () => {
     setBusy(true);
-    setStatusBanner(null);
+    setStatusBanner({ tone: "info", text: "正在同步学习数据，等待完成时可以继续使用应用。" });
     try {
       await applyPatch({
         appKey: appKeyInput.trim(),
@@ -342,7 +350,11 @@ export function DropboxSyncModal({
                     <button
                       type="button"
                       className="sync-link-btn"
-                      onClick={() => openExternal(DROPBOX_CONSOLE_URL)}
+                      onClick={() => {
+                        void openExternal(DROPBOX_CONSOLE_URL).catch(() =>
+                          setStatusBanner({ tone: "err", text: "无法打开 Dropbox App Console。" }),
+                        );
+                      }}
                     >
                       <Icon name="link" size={12} />
                       打开 Dropbox App Console
@@ -410,9 +422,9 @@ export function DropboxSyncModal({
                       <button
                         type="button"
                         className="text-btn"
-                        onClick={() => {
-                          void api?.copyText?.(pkceInfo.authUrl);
-                          onToast("授权链接已复制到剪贴板");
+                        onClick={async () => {
+                          const copied = await api?.copyText?.(pkceInfo.authUrl);
+                          onToast(copied ? "授权链接已复制到剪贴板" : "无法复制授权链接");
                         }}
                       >
                         复制授权链接

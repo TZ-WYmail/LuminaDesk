@@ -243,6 +243,8 @@ struct AppState {
     adaptive_theme: Mutex<AdaptiveTheme>,
     timelapse: Mutex<timelapse::TimelapseManager>,
     sync: Mutex<sync::SyncManager>,
+    sync_job: Mutex<()>,
+    database_path: PathBuf,
     store: Mutex<Option<Connection>>,
     layout: Mutex<DesktopLayout>,
     drag: Mutex<Option<DragState>>,
@@ -1498,31 +1500,58 @@ fn stop_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Summary {
 
 fn trigger_background_auto_sync(app: tauri::AppHandle) {
     std::thread::spawn(move || {
-        let Some(state) = app.try_state::<AppState>() else {
-            return;
-        };
-        let should_run = {
-            let sync_mgr = state.sync.lock().unwrap();
-            sync_mgr.config.enabled && sync_mgr.config.auto_sync_on_finish
-        };
-        if !should_run {
-            return;
-        }
-        let res = {
-            let mut sync_mgr = state.sync.lock().unwrap();
-            let mut store_guard = state.store.lock().unwrap();
-            match store_guard.as_mut() {
-                Some(conn) => sync_mgr.sync_now(&state.data_dir, conn),
-                None => return,
-            }
-        };
-        if res.is_ok() {
-            let _ = app.emit("sessions:updated", ());
-            let _ = app.emit("todos:updated", ());
-        }
-        let public_cfg = sync::SyncConfigPublic::from(&state.sync.lock().unwrap().config);
-        let _ = app.emit("sync:updated", &public_cfg);
+        let _ = run_sync_job(&app, true);
     });
+}
+
+fn run_sync_job(app: &tauri::AppHandle, automatic: bool) -> Result<Option<sync::SyncResult>, String> {
+    let state = app.state::<AppState>();
+    let _job = if automatic {
+        state.sync_job.lock().map_err(|_| "同步任务异常")?
+    } else {
+        state.sync_job.try_lock().map_err(|_| "已有同步任务正在运行，请稍后再试")?
+    };
+    let original = state.sync.lock().unwrap().config.clone();
+    if automatic && !(original.enabled && original.auto_sync_on_finish) {
+        return Ok(None);
+    }
+
+    let check_current = || {
+        let manager = state.sync.lock().unwrap();
+        if manager.config.matches_sync_target(&original) {
+            Ok(())
+        } else {
+            Err("同步设置已更改，请重新发起同步".into())
+        }
+    };
+    let mut working = original.clone();
+    // Network I/O uses a snapshot of the settings and a separate SQLite connection.
+    // The main connection remains available to the timer, dashboard and todo list.
+    let result = Connection::open_with_flags(
+        &state.database_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|error| format!("无法打开同步数据库: {error}"))
+    .and_then(|mut conn| working.sync_now(&state.data_dir, &mut conn, check_current));
+
+    let public_config = {
+        let mut manager = state.sync.lock().unwrap();
+        if !manager.config.matches_sync_target(&original) {
+            None
+        } else {
+            manager.record_sync_result(&state.data_dir, &working, &result);
+            Some(sync::SyncConfigPublic::from(&manager.config))
+        }
+    };
+    // The remote records may have merged locally even if uploading the result failed.
+    let _ = app.emit("sessions:updated", ());
+    let _ = app.emit("todos:updated", ());
+    if let Some(public_config) = public_config {
+        let _ = app.emit("sync:updated", &public_config);
+        result.map(Some)
+    } else {
+        Err("同步设置已更改，请重新发起同步".into())
+    }
 }
 
 #[tauri::command]
@@ -1705,48 +1734,52 @@ fn start_dropbox_auth(
     app_key: String,
     open_browser: Option<bool>,
 ) -> Result<sync::PkceStartResult, String> {
-    let mut mgr = state.sync.lock().unwrap();
-    let res = mgr.start_pkce(&app_key)?;
-    mgr.save(&state.data_dir);
+    let res = {
+        let mut mgr = state.sync.lock().unwrap();
+        let res = mgr.start_pkce(&app_key)?;
+        mgr.save(&state.data_dir);
+        res
+    };
     if open_browser.unwrap_or(true) {
-        let _ = std::process::Command::new("xdg-open").arg(&res.auth_url).spawn();
+        launch_browser(&res.auth_url)?;
     }
     Ok(res)
 }
 
 #[tauri::command]
-fn finish_dropbox_auth(
+async fn finish_dropbox_auth(
     app: tauri::AppHandle,
-    state: State<AppState>,
     code: String,
     verifier: Option<String>,
 ) -> Result<sync::SyncConfigPublic, String> {
-    let updated = state
-        .sync
-        .lock()
-        .unwrap()
-        .finish_pkce(&state.data_dir, &code, verifier.as_deref())?;
+    let worker_app = app.clone();
+    let updated = tauri::async_runtime::spawn_blocking(move || {
+        let state = worker_app.state::<AppState>();
+        let exchange = state
+            .sync
+            .lock()
+            .unwrap()
+            .prepare_pkce_exchange(&code, verifier.as_deref())?;
+        let tokens = exchange.request_tokens()?;
+        let result = state
+            .sync
+            .lock()
+            .unwrap()
+            .complete_pkce_exchange(&state.data_dir, exchange, tokens);
+        result
+    })
+    .await
+    .map_err(|error| format!("Dropbox 授权任务未完成: {error}"))??;
     let _ = app.emit("sync:updated", &updated);
     Ok(updated)
 }
 
 #[tauri::command]
-fn sync_now(app: tauri::AppHandle, state: State<AppState>) -> Result<sync::SyncResult, String> {
-    let result = {
-        let mut sync_mgr = state.sync.lock().unwrap();
-        let mut store_guard = state.store.lock().unwrap();
-        let conn = store_guard
-            .as_mut()
-            .ok_or_else(|| "本地数据库不可用".to_string())?;
-        sync_mgr.sync_now(&state.data_dir, conn)
-    };
-    let public_cfg = sync::SyncConfigPublic::from(&state.sync.lock().unwrap().config);
-    let _ = app.emit("sync:updated", &public_cfg);
-    if result.is_ok() {
-        let _ = app.emit("sessions:updated", ());
-        let _ = app.emit("todos:updated", ());
-    }
-    result
+async fn sync_now(app: tauri::AppHandle) -> Result<sync::SyncResult, String> {
+    tauri::async_runtime::spawn_blocking(move || run_sync_job(&app, false))
+        .await
+        .map_err(|error| format!("同步任务未完成: {error}"))??
+        .ok_or_else(|| "同步任务未启动".into())
 }
 
 #[tauri::command]
@@ -1755,11 +1788,15 @@ fn open_external_url(url: String) -> Result<bool, String> {
     if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
         return Err("仅允许打开 HTTP/HTTPS 链接".into());
     }
-    std::process::Command::new("xdg-open")
-        .arg(trimmed)
-        .spawn()
-        .map_err(|e| format!("无法启动浏览器: {e}"))?;
+    launch_browser(trimmed)?;
     Ok(true)
+}
+
+fn launch_browser(url: &str) -> Result<(), String> {
+    use gdk_pixbuf::gio::{AppInfo, AppLaunchContext};
+
+    AppInfo::launch_default_for_uri(url, None::<&AppLaunchContext>)
+        .map_err(|error| format!("无法打开系统默认浏览器: {error}"))
 }
 
 #[tauri::command]
@@ -1811,7 +1848,8 @@ fn main() {
         .plugin(shortcut_plugin)
         .setup(move |app| {
             let data_dir = environment.data_dir();
-            let connection = store::open_store(&data_dir.join(environment.database))
+            let database_path = data_dir.join(environment.database);
+            let connection = store::open_store(&database_path)
                 .map_err(|error| error.to_string())?;
             let layout = load_layout(&data_dir);
             let config = load_config(&data_dir);
@@ -1830,6 +1868,8 @@ fn main() {
                 adaptive_theme: Mutex::new(initial_theme),
                 timelapse: Mutex::new(timelapse_mgr),
                 sync: Mutex::new(sync_mgr),
+                sync_job: Mutex::new(()),
+                database_path,
                 store: Mutex::new(Some(connection)),
                 layout: Mutex::new(layout),
                 drag: Mutex::new(None),
