@@ -97,66 +97,69 @@ pub fn open_store(path: &Path) -> Result<Connection, String> {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|error| error.to_string())?;
 
-    match version {
-        0 => {
+    if !(0..=SCHEMA_VERSION).contains(&version) {
+        return Err(format!("Unsupported database schema version {version}"));
+    }
+
+    migration
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                date_key TEXT NOT NULL,
+                start_clock TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                minutes INTEGER NOT NULL,
+                planned INTEGER NOT NULL,
+                scene TEXT NOT NULL,
+                net_input INTEGER NOT NULL,
+                delete_rate REAL NOT NULL,
+                kpm INTEGER NOT NULL,
+                cpm INTEGER NOT NULL,
+                posture INTEGER NOT NULL,
+                tag TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sessions_date ON sessions(date_key);",
+        )
+        .map_err(|error| error.to_string())?;
+
+    // Older installations can have a sessions table without a version, and
+    // 1.5.0 could mark that table as v2 without adding the new columns.
+    let columns = {
+        let mut statement = migration
+            .prepare("PRAGMA table_info(sessions)")
+            .map_err(|error| error.to_string())?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|error| error.to_string())?;
+        names
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+
+    for (name, definition) in [
+        ("curve_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("timelapse_path", "TEXT"),
+        ("timelapse_frames", "INTEGER NOT NULL DEFAULT 0"),
+        ("timelapse_interval", "INTEGER NOT NULL DEFAULT 30"),
+        ("updated_at", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !columns.iter().any(|column| column == name) {
             migration
-                .execute_batch(
-                    "CREATE TABLE IF NOT EXISTS sessions (
-                        id TEXT PRIMARY KEY,
-                        date_key TEXT NOT NULL,
-                        start_clock TEXT NOT NULL,
-                        started_at INTEGER NOT NULL,
-                        minutes INTEGER NOT NULL,
-                        planned INTEGER NOT NULL,
-                        scene TEXT NOT NULL,
-                        net_input INTEGER NOT NULL,
-                        delete_rate REAL NOT NULL,
-                        kpm INTEGER NOT NULL,
-                        cpm INTEGER NOT NULL,
-                        posture INTEGER NOT NULL,
-                        tag TEXT NOT NULL,
-                        curve_json TEXT NOT NULL DEFAULT '[]',
-                        timelapse_path TEXT,
-                        timelapse_frames INTEGER NOT NULL DEFAULT 0,
-                        timelapse_interval INTEGER NOT NULL DEFAULT 30,
-                        updated_at INTEGER NOT NULL DEFAULT 0
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_sessions_date ON sessions(date_key);",
-                )
-                .map_err(|error| error.to_string())?;
-            migration
-                .execute_batch(CREATE_TODOS_SQL)
-                .map_err(|error| error.to_string())?;
-            migration
-                .pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(|error| error.to_string())?;
+                .execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {name} {definition}"))
+                .map_err(|error| format!("Could not migrate sessions.{name}: {error}"))?;
         }
-        1 => {
-            for alter in [
-                "ALTER TABLE sessions ADD COLUMN curve_json TEXT NOT NULL DEFAULT '[]'",
-                "ALTER TABLE sessions ADD COLUMN timelapse_path TEXT",
-                "ALTER TABLE sessions ADD COLUMN timelapse_frames INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE sessions ADD COLUMN timelapse_interval INTEGER NOT NULL DEFAULT 30",
-                "ALTER TABLE sessions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
-            ] {
-                let _ = migration.execute(alter, []);
-            }
-            migration
-                .execute("UPDATE sessions SET updated_at = started_at WHERE updated_at = 0", [])
-                .map_err(|error| error.to_string())?;
-            migration
-                .execute_batch(CREATE_TODOS_SQL)
-                .map_err(|error| error.to_string())?;
-            migration
-                .pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(|error| error.to_string())?;
-        }
-        SCHEMA_VERSION => {
-            migration
-                .execute_batch(CREATE_TODOS_SQL)
-                .map_err(|error| error.to_string())?;
-        }
-        _ => return Err(format!("Unsupported database schema version {version}")),
+    }
+
+    migration
+        .execute("UPDATE sessions SET updated_at = started_at WHERE updated_at = 0", [])
+        .map_err(|error| error.to_string())?;
+    migration
+        .execute_batch(CREATE_TODOS_SQL)
+        .map_err(|error| error.to_string())?;
+    if version < SCHEMA_VERSION {
+        migration
+            .pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(|error| error.to_string())?;
     }
 
     migration.commit().map_err(|error| error.to_string())?;
@@ -555,6 +558,67 @@ pub fn now_millis() -> i64 {
 mod tests {
     use super::*;
 
+    const LEGACY_SESSIONS_SQL: &str = "CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            date_key TEXT NOT NULL,
+            start_clock TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            minutes INTEGER NOT NULL,
+            planned INTEGER NOT NULL,
+            scene TEXT NOT NULL,
+            net_input INTEGER NOT NULL,
+            delete_rate REAL NOT NULL,
+            kpm INTEGER NOT NULL,
+            cpm INTEGER NOT NULL,
+            posture INTEGER NOT NULL,
+            tag TEXT NOT NULL
+        );
+        INSERT INTO sessions VALUES (
+            's-v1', '2026-12-09', '09:00', 1765242000000, 25, 25, 'writing',
+            520, 0.05, 110, 22, 0, '稳定输出型'
+        );";
+
+    #[test]
+    fn repairs_unversioned_and_incomplete_v2_databases() {
+        let dir = std::env::temp_dir().join(format!("lumina-store-repair-{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for version in [0, 2] {
+            let path = dir.join(format!("v{version}.sqlite"));
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(LEGACY_SESSIONS_SQL).unwrap();
+                conn.pragma_update(None, "user_version", version).unwrap();
+                if version == 2 {
+                    conn.execute_batch(
+                        "ALTER TABLE sessions ADD COLUMN curve_json TEXT NOT NULL DEFAULT '[]';
+                         UPDATE sessions SET curve_json = '[12.0,23.0]';",
+                    )
+                    .unwrap();
+                }
+            }
+
+            let conn = open_store(&path).unwrap();
+            let mut sessions = list_sessions(&conn).unwrap();
+            assert_eq!(sessions.len(), 1);
+            let mut session = sessions.pop().unwrap();
+            assert_eq!(session.net_input, 520);
+            assert_eq!(session.updated_at, session.started_at.unwrap());
+            assert_eq!(session.timelapse_interval, 30);
+            let expected_curve = if version == 2 { vec![12.0, 23.0] } else { vec![] };
+            assert_eq!(session.curve, expected_curve);
+
+            session.id = "new-session".into();
+            save_session(&conn, &session).unwrap();
+            drop(conn);
+
+            let conn = open_store(&path).unwrap();
+            let sessions = list_sessions(&conn).unwrap();
+            assert_eq!(sessions.len(), 2);
+            assert!(sessions.iter().all(|session| session.curve == expected_curve));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn migrate_v1_and_preserve_local_timelapse_on_sync() {
         let dir = std::env::temp_dir().join(format!("lumina-store-test-{}", now_millis()));
@@ -563,32 +627,10 @@ mod tests {
         let dummy_video = dir.join("clip.mp4");
         std::fs::write(&dummy_video, b"mp4data").unwrap();
 
-        // Simulate a v1 database
         {
             let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE sessions (
-                    id TEXT PRIMARY KEY,
-                    date_key TEXT NOT NULL,
-                    start_clock TEXT NOT NULL,
-                    started_at INTEGER NOT NULL,
-                    minutes INTEGER NOT NULL,
-                    planned INTEGER NOT NULL,
-                    scene TEXT NOT NULL,
-                    net_input INTEGER NOT NULL,
-                    delete_rate REAL NOT NULL,
-                    kpm INTEGER NOT NULL,
-                    cpm INTEGER NOT NULL,
-                    posture INTEGER NOT NULL,
-                    tag TEXT NOT NULL
-                );
-                INSERT INTO sessions VALUES (
-                    's-v1', '2026-12-09', '09:00', 1765242000000, 25, 25, 'writing',
-                    520, 0.05, 110, 22, 0, '稳定输出型'
-                );
-                PRAGMA user_version = 1;",
-            )
-            .unwrap();
+            conn.execute_batch(LEGACY_SESSIONS_SQL).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
         }
 
         let mut conn = open_store(&db_path).expect("migrate v1 -> v2");
