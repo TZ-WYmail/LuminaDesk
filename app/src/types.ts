@@ -1,6 +1,8 @@
 export type SceneId = "writing" | "reading" | "paper";
 export type AccentId = "auto" | "glacier" | "midnight" | "gold";
 export type ViewState = "dashboard" | "focus" | "recap" | "rest";
+export type TimerDisplayMode = "classic" | "fuzzy" | "liquid";
+export type KpmGameSkin = "orbit" | "terrarium";
 
 export interface Scene {
   id: SceneId;
@@ -29,6 +31,7 @@ export interface Session {
   timelapsePath?: string;
   timelapseFrames?: number;
   timelapseInterval?: number;
+  orbitDistance?: number;
   updatedAt?: number;
 }
 
@@ -65,6 +68,10 @@ export interface Settings {
   compactFocus: boolean;
   timelapse: boolean;
   posture: boolean;
+  timerDisplayMode?: TimerDisplayMode;
+  restAudioCue?: boolean;
+  kpmGameEnabled?: boolean;
+  kpmGameSkin?: KpmGameSkin;
 }
 
 export interface FocusConfig {
@@ -100,6 +107,7 @@ export interface RecapData {
   timelapseSeconds: number;
   timelapseInterval?: number;
   hasTimelapse?: boolean;
+  orbitDistance?: number;
   isSample?: boolean;
 }
 

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod environment;
+mod posture;
 mod store;
 mod sync;
 mod telemetry;
@@ -62,6 +63,8 @@ struct FocusConfigPayload {
     count_up: bool,
     #[serde(default = "default_true")]
     timelapse: bool,
+    #[serde(default = "default_true")]
+    posture: bool,
 }
 
 impl Default for FocusConfigPayload {
@@ -72,6 +75,7 @@ impl Default for FocusConfigPayload {
             scene: "writing".into(),
             count_up: false,
             timelapse: true,
+            posture: true,
         }
     }
 }
@@ -108,6 +112,9 @@ struct FinishedSessionPayload {
     kpm: u64,
     cpm: u64,
     curve: Vec<f64>,
+    posture_score: u64,
+    posture_alerts: u64,
+    orbit_distance: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,6 +146,14 @@ struct DesktopState {
     curve: Vec<f64>,
     drift_alert: bool,
     ghost: bool,
+    rest_routine_id: String,
+    orbit_distance: f64,
+    posture_enabled: bool,
+    posture_status: String,
+    posture_score: u64,
+    posture_alert: bool,
+    posture_reason: Option<String>,
+    posture_alerts_count: u64,
     latest_finished: Option<FinishedSessionPayload>,
 }
 
@@ -202,6 +217,11 @@ struct SessionRuntime {
     ghost: bool,
     timer_expanded: bool,
     applied_timer_expanded: bool,
+    low_power: bool,
+    rest_routine_id: String,
+    rest_recent: Vec<String>,
+    orbit_distance: f64,
+    orbit_resonance_ticks: u64,
     latest_finished: Option<FinishedSessionPayload>,
 }
 
@@ -220,6 +240,11 @@ impl Default for SessionRuntime {
             ghost: false,
             timer_expanded: false,
             applied_timer_expanded: false,
+            low_power: true,
+            rest_routine_id: "eye_care".into(),
+            rest_recent: Vec::new(),
+            orbit_distance: 0.0,
+            orbit_resonance_ticks: 0,
             latest_finished: None,
         }
     }
@@ -242,6 +267,7 @@ struct AppState {
     runtime: Mutex<SessionRuntime>,
     adaptive_theme: Mutex<AdaptiveTheme>,
     timelapse: Mutex<timelapse::TimelapseManager>,
+    posture: posture::PostureManager,
     sync: Mutex<sync::SyncManager>,
     sync_job: Mutex<()>,
     database_path: PathBuf,
@@ -590,6 +616,7 @@ fn build_desktop_state(state: &AppState) -> DesktopState {
     let runtime = state.runtime.lock().unwrap();
     let telemetry = state.telemetry.lock().unwrap();
     let timelapse = state.timelapse.lock().unwrap();
+    let posture_snap = state.posture.live_snapshot();
     let snapshot = telemetry.snapshot();
     let char_estimate = (snapshot.typing_keys as f64 / 2.5).round() as u64;
     let net_input = char_estimate.saturating_sub(snapshot.delete_count);
@@ -641,8 +668,62 @@ fn build_desktop_state(state: &AppState) -> DesktopState {
         },
         drift_alert: runtime.drift_alert,
         ghost: runtime.ghost,
+        rest_routine_id: runtime.rest_routine_id.clone(),
+        orbit_distance: (runtime.orbit_distance * 10.0).round() / 10.0,
+        posture_enabled: runtime.config.posture,
+        posture_status: posture_snap.status,
+        posture_score: posture_snap.score,
+        posture_alert: posture_snap.alert,
+        posture_reason: posture_snap.reason,
+        posture_alerts_count: posture_snap.alerts_count,
         latest_finished: runtime.latest_finished.clone(),
     }
+}
+
+fn pick_next_rest_routine(runtime: &mut SessionRuntime) -> String {
+    let mut pool: Vec<&str> = match runtime.config.scene.as_str() {
+        "writing" => vec![
+            "eye_care",
+            "eye_care",
+            "neck_yoga",
+            "neck_yoga",
+            "breath_478",
+            "micro_move",
+        ],
+        "reading" => vec![
+            "neck_yoga",
+            "neck_yoga",
+            "eye_care",
+            "micro_move",
+            "micro_move",
+            "breath_478",
+        ],
+        _ => vec![
+            "neck_yoga",
+            "eye_care",
+            "breath_478",
+            "micro_move",
+        ],
+    };
+    let last = runtime.rest_routine_id.as_str();
+    let prev = runtime.rest_recent.first().map(|s| s.as_str()).unwrap_or("");
+    pool.retain(|id| *id != last && *id != prev);
+    if pool.is_empty() {
+        pool = ["eye_care", "neck_yoga", "breath_478", "micro_move"]
+            .into_iter()
+            .filter(|id| *id != last)
+            .collect();
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize ^ d.as_secs() as usize)
+        .unwrap_or(0);
+    let chosen = pool[nanos % pool.len()].to_string();
+    runtime.rest_recent.retain(|item| item != &chosen);
+    runtime.rest_recent.insert(0, chosen.clone());
+    runtime.rest_recent.truncate(3);
+    runtime.rest_routine_id = chosen.clone();
+    chosen
 }
 
 fn emit_desktop_state(app: &tauri::AppHandle, state: &AppState) {
@@ -764,10 +845,13 @@ fn apply_timer_height(app: &tauri::AppHandle, expanded: bool) {
 }
 
 fn sync_timer_height(app: &tauri::AppHandle, state: &AppState) {
+    let posture_alert = state.posture.live_snapshot().alert;
     let should_expand = {
         let mut runtime = state.runtime.lock().unwrap();
         let next = runtime.timer_expanded
-            || (runtime.mode == SessionMode::Focusing && runtime.drift_alert && !runtime.ghost);
+            || (runtime.mode == SessionMode::Focusing
+                && !runtime.ghost
+                && (runtime.drift_alert || (runtime.config.posture && posture_alert)));
         if next == runtime.applied_timer_expanded {
             return;
         }
@@ -789,14 +873,18 @@ fn complete_focus_internal(app: &tauri::AppHandle, state: &AppState) -> Option<F
 
     clear_recovery_file(state);
     apply_timer_ghost(app, state, false);
+    let posture_snap = state.posture.set_paused_or_stop(true);
 
-    let config = {
+    let (config, orbit_distance) = {
         let mut runtime = state.runtime.lock().unwrap();
+        let dist = (runtime.orbit_distance * 10.0).round() / 10.0;
         runtime.mode = SessionMode::Idle;
         runtime.drift_alert = false;
         runtime.drift_snoozed_until = None;
         runtime.timer_expanded = false;
-        runtime.config.clone()
+        runtime.orbit_distance = 0.0;
+        runtime.orbit_resonance_ticks = 0;
+        (runtime.config.clone(), dist)
     };
     sync_timer_height(app, state);
 
@@ -853,12 +941,17 @@ fn complete_focus_internal(app: &tauri::AppHandle, state: &AppState) -> Option<F
         delete_rate: summary.delete_rate,
         kpm: summary.snapshot.kpm as i64,
         cpm: summary.snapshot.cpm as i64,
-        posture: 0,
+        posture: if config.posture {
+            posture_snap.score as i64
+        } else {
+            0
+        },
         tag,
         curve: summary.curve.clone(),
         timelapse_path,
         timelapse_frames,
         timelapse_interval,
+        orbit_distance,
         updated_at: store::now_millis(),
     };
 
@@ -881,6 +974,13 @@ fn complete_focus_internal(app: &tauri::AppHandle, state: &AppState) -> Option<F
         kpm: summary.snapshot.kpm,
         cpm: summary.snapshot.cpm,
         curve: summary.curve,
+        posture_score: if config.posture { posture_snap.score } else { 0 },
+        posture_alerts: if config.posture {
+            posture_snap.alerts_count
+        } else {
+            0
+        },
+        orbit_distance,
     };
 
     {
@@ -935,6 +1035,33 @@ fn start_ticker(app: tauri::AppHandle) {
 
                     let should_finish = {
                         let mut runtime = state.runtime.lock().unwrap();
+                        if !snapshot.paused {
+                            if runtime.config.scene == "writing" {
+                                let effective_kpm = snapshot.kpm.min(240) as f64;
+                                let char_est = (snapshot.typing_keys as f64 / 2.5).max(1.0);
+                                let del_ratio =
+                                    snapshot.delete_count as f64 / (char_est + snapshot.delete_count as f64);
+                                let del_damp = if del_ratio > 0.35 { 0.65 } else { 1.0 };
+                                let in_resonance = (95..=230).contains(&snapshot.kpm);
+                                if in_resonance {
+                                    runtime.orbit_resonance_ticks =
+                                        runtime.orbit_resonance_ticks.saturating_add(1);
+                                } else {
+                                    runtime.orbit_resonance_ticks = 0;
+                                }
+                                let res_mul = if runtime.orbit_resonance_ticks >= 20 {
+                                    1.15
+                                } else {
+                                    1.0
+                                };
+                                let step =
+                                    (0.008 + (effective_kpm / 120.0) * 0.025 * del_damp) * res_mul;
+                                runtime.orbit_distance += step;
+                            } else {
+                                runtime.orbit_resonance_ticks = 0;
+                                runtime.orbit_distance += 0.024;
+                            }
+                        }
                         if runtime.config.scene == "writing" && !snapshot.paused {
                             let snoozed = runtime
                                 .drift_snoozed_until
@@ -991,6 +1118,7 @@ fn quit_application(app: &tauri::AppHandle) {
         }
         save_all_visible_layouts(app, &state);
         state.timelapse.lock().unwrap().cancel_recording();
+        state.posture.shutdown();
         if state.telemetry.lock().unwrap().active() {
             write_recovery(&state);
         }
@@ -1226,7 +1354,7 @@ fn start_focus(
     config: Option<FocusConfigPayload>,
     hide_main_window: Option<bool>,
 ) -> DesktopState {
-    let resolved_config = {
+    let (resolved_config, low_power) = {
         let mut runtime = state.runtime.lock().unwrap();
         if let Some(next) = config {
             runtime.config = sanitize_config(next);
@@ -1241,7 +1369,9 @@ fn start_focus(
         runtime.drift_snoozed_until = None;
         runtime.latest_finished = None;
         runtime.timer_expanded = false;
-        runtime.config.clone()
+        runtime.orbit_distance = 0.0;
+        runtime.orbit_resonance_ticks = 0;
+        (runtime.config.clone(), runtime.low_power)
     };
     clear_recovery_file(&state);
     ensure_hook(&app);
@@ -1250,6 +1380,11 @@ fn start_focus(
         state.timelapse.lock().unwrap().start_recording(&state.data_dir);
     } else {
         state.timelapse.lock().unwrap().cancel_recording();
+    }
+    if resolved_config.posture {
+        state.posture.start_monitoring(low_power);
+    } else {
+        state.posture.set_paused_or_stop(true);
     }
     sync_timer_height(&app, &state);
     if hide_main_window.unwrap_or(false) {
@@ -1261,16 +1396,23 @@ fn start_focus(
 
 #[tauri::command]
 fn toggle_pause(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
-    let mode = state.runtime.lock().unwrap().mode;
+    let (mode, posture_enabled, low_power) = {
+        let runtime = state.runtime.lock().unwrap();
+        (runtime.mode, runtime.config.posture, runtime.low_power)
+    };
     match mode {
         SessionMode::Focusing => {
             let mut telemetry = state.telemetry.lock().unwrap();
             if telemetry.paused() {
                 telemetry.resume();
                 state.timelapse.lock().unwrap().set_paused(false);
+                if posture_enabled {
+                    state.posture.set_paused(false, low_power);
+                }
             } else {
                 telemetry.pause();
                 state.timelapse.lock().unwrap().set_paused(true);
+                state.posture.set_paused(true, low_power);
             }
         }
         SessionMode::Resting => {
@@ -1305,6 +1447,7 @@ fn cancel_focus(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
         }
     }
     state.timelapse.lock().unwrap().cancel_recording();
+    state.posture.set_paused_or_stop(true);
     clear_recovery_file(&state);
     apply_timer_ghost(&app, &state, false);
     {
@@ -1313,6 +1456,8 @@ fn cancel_focus(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
         runtime.drift_alert = false;
         runtime.drift_snoozed_until = None;
         runtime.timer_expanded = false;
+        runtime.orbit_distance = 0.0;
+        runtime.orbit_resonance_ticks = 0;
     }
     sync_timer_height(&app, &state);
     emit_desktop_state(&app, &state);
@@ -1325,6 +1470,7 @@ fn start_rest(
     state: State<AppState>,
     minutes: Option<u64>,
 ) -> DesktopState {
+    state.posture.set_paused_or_stop(true);
     {
         let mut runtime = state.runtime.lock().unwrap();
         let mins = minutes.unwrap_or(runtime.config.break_min).clamp(1, 45);
@@ -1336,8 +1482,37 @@ fn start_rest(
         runtime.rest_paused_total = Duration::ZERO;
         runtime.latest_finished = None;
         runtime.timer_expanded = false;
+        pick_next_rest_routine(&mut runtime);
     }
     sync_timer_height(&app, &state);
+    emit_desktop_state(&app, &state);
+    build_desktop_state(&state)
+}
+
+#[tauri::command]
+fn shuffle_rest_routine(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
+    {
+        let mut runtime = state.runtime.lock().unwrap();
+        pick_next_rest_routine(&mut runtime);
+    }
+    emit_desktop_state(&app, &state);
+    build_desktop_state(&state)
+}
+
+#[tauri::command]
+fn set_rest_routine(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    routine_id: String,
+) -> DesktopState {
+    let valid = matches!(
+        routine_id.as_str(),
+        "eye_care" | "neck_yoga" | "breath_478" | "micro_move" | "quiet"
+    );
+    if valid {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.rest_routine_id = routine_id;
+    }
     emit_desktop_state(&app, &state);
     build_desktop_state(&state)
 }
@@ -1405,7 +1580,32 @@ fn clear_latest_finished(app: tauri::AppHandle, state: State<AppState>) {
 }
 
 #[tauri::command]
-fn notify_settings_changed(app: tauri::AppHandle, settings: serde_json::Value) {
+fn notify_settings_changed(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    settings: serde_json::Value,
+) {
+    let low_power = settings
+        .get("lowPower")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let posture_opt = settings.get("posture").and_then(|v| v.as_bool());
+    let (mode, paused, posture_cfg) = {
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.low_power = low_power;
+        if let Some(enabled) = posture_opt {
+            runtime.config.posture = enabled;
+        }
+        let paused = state.telemetry.lock().unwrap().paused();
+        (runtime.mode, paused, runtime.config.posture)
+    };
+    if mode == SessionMode::Focusing {
+        if posture_cfg && !paused {
+            state.posture.set_paused(false, low_power);
+        } else {
+            state.posture.set_paused(true, low_power);
+        }
+    }
     let _ = app.emit("settings:updated", settings);
 }
 
@@ -1436,10 +1636,11 @@ fn start_telemetry(
     state: State<AppState>,
     meta: SessionMeta,
 ) -> StartResult {
-    {
+    let (low_power, posture_enabled) = {
         let mut runtime = state.runtime.lock().unwrap();
         runtime.config.scene = meta.scene;
         runtime.config.timelapse = meta.timelapse;
+        runtime.config.posture = meta.posture;
         if meta.planned_sec > 0 {
             runtime.config.duration_min = (meta.planned_sec / 60).max(1);
             runtime.config.count_up = false;
@@ -1449,7 +1650,10 @@ fn start_telemetry(
         runtime.mode = SessionMode::Focusing;
         runtime.drift_alert = false;
         runtime.drift_snoozed_until = None;
-    }
+        runtime.orbit_distance = 0.0;
+        runtime.orbit_resonance_ticks = 0;
+        (runtime.low_power, runtime.config.posture)
+    };
     clear_recovery_file(&state);
     ensure_hook(&app);
     let snapshot = state.telemetry.lock().unwrap().start();
@@ -1458,6 +1662,11 @@ fn start_telemetry(
     } else {
         state.timelapse.lock().unwrap().cancel_recording();
     }
+    if posture_enabled {
+        state.posture.start_monitoring(low_power);
+    } else {
+        state.posture.set_paused_or_stop(true);
+    }
     emit_desktop_state(&app, &state);
     StartResult { ok: true, snapshot }
 }
@@ -1465,7 +1674,9 @@ fn start_telemetry(
 #[tauri::command]
 fn pause_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Snapshot {
     let snapshot = state.telemetry.lock().unwrap().pause();
+    let low_power = state.runtime.lock().unwrap().low_power;
     state.timelapse.lock().unwrap().set_paused(true);
+    state.posture.set_paused(true, low_power);
     emit_desktop_state(&app, &state);
     snapshot
 }
@@ -1473,7 +1684,14 @@ fn pause_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Snapshot {
 #[tauri::command]
 fn resume_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Snapshot {
     let snapshot = state.telemetry.lock().unwrap().resume();
+    let (low_power, posture_enabled) = {
+        let runtime = state.runtime.lock().unwrap();
+        (runtime.low_power, runtime.config.posture)
+    };
     state.timelapse.lock().unwrap().set_paused(false);
+    if posture_enabled {
+        state.posture.set_paused(false, low_power);
+    }
     emit_desktop_state(&app, &state);
     snapshot
 }
@@ -1487,6 +1705,7 @@ fn snapshot_telemetry(state: State<AppState>) -> Snapshot {
 fn stop_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Summary {
     let summary = state.telemetry.lock().unwrap().stop();
     state.timelapse.lock().unwrap().cancel_recording();
+    state.posture.set_paused_or_stop(true);
     clear_recovery_file(&state);
     {
         let mut runtime = state.runtime.lock().unwrap();
@@ -1826,6 +2045,65 @@ fn get_app_info() -> AppInfo {
     }
 }
 
+#[tauri::command]
+fn get_posture_status(state: State<AppState>) -> posture::PostureRuntimeStatus {
+    state.posture.runtime_status()
+}
+
+#[tauri::command]
+async fn download_posture_model(app: tauri::AppHandle) -> Result<posture::PostureRuntimeStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.posture.prepare_model()
+    })
+    .await
+    .map_err(|e| format!("模型准备任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn probe_posture_pose(app: tauri::AppHandle) -> Result<posture::PosturePoseSample, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.posture.probe_pose_once()
+    })
+    .await
+    .map_err(|e| format!("坐姿采样任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn calibrate_posture_baseline(app: tauri::AppHandle) -> Result<posture::PostureRuntimeStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let conn = state.store.lock().unwrap();
+        let connection = conn
+            .as_ref()
+            .ok_or_else(|| "本地数据库未打开，无法保存坐姿基准".to_string())?;
+        state.posture.calibrate_and_save(connection)
+    })
+    .await
+    .map_err(|e| format!("坐姿定标任务异常: {e}"))?
+}
+
+#[tauri::command]
+fn clear_posture_baseline(state: State<AppState>) -> Result<posture::PostureRuntimeStatus, String> {
+    {
+        let conn = state.store.lock().unwrap();
+        if let Some(c) = conn.as_ref() {
+            store::delete_kv(c, posture::BASELINE_KV_KEY)?;
+        }
+    }
+    state.posture.set_baseline(None);
+    Ok(state.posture.runtime_status())
+}
+
+#[tauri::command]
+fn snooze_posture(app: tauri::AppHandle, state: State<AppState>, minutes: u64) -> DesktopState {
+    let _ = state.posture.snooze(minutes);
+    sync_timer_height(&app, &state);
+    emit_desktop_state(&app, &state);
+    build_desktop_state(&state)
+}
+
 fn main() {
     if std::env::var_os("GDK_BACKEND").is_none() {
         std::env::set_var("GDK_BACKEND", "x11");
@@ -1863,6 +2141,11 @@ fn main() {
             initial_theme.fingerprint = wallpaper::wallpaper_fingerprint();
 
             let timelapse_mgr = timelapse::TimelapseManager::load(&data_dir);
+            let posture_baseline = store::get_kv(&connection, posture::BASELINE_KV_KEY)
+                .ok()
+                .flatten()
+                .and_then(|json| serde_json::from_str::<posture::PostureBaseline>(&json).ok());
+            let posture_mgr = posture::PostureManager::new(&data_dir, posture_baseline);
             let sync_mgr = sync::SyncManager::load(&data_dir);
             sync::warm_proxy_resolver();
 
@@ -1874,6 +2157,7 @@ fn main() {
                 }),
                 adaptive_theme: Mutex::new(initial_theme),
                 timelapse: Mutex::new(timelapse_mgr),
+                posture: posture_mgr,
                 sync: Mutex::new(sync_mgr),
                 sync_job: Mutex::new(()),
                 database_path,
@@ -1984,7 +2268,15 @@ fn main() {
             cancel_focus,
             start_rest,
             finish_rest,
+            shuffle_rest_routine,
+            set_rest_routine,
             snooze_drift,
+            snooze_posture,
+            get_posture_status,
+            download_posture_model,
+            probe_posture_pose,
+            calibrate_posture_baseline,
+            clear_posture_baseline,
             set_timer_expanded,
             set_ghost,
             clear_latest_finished,

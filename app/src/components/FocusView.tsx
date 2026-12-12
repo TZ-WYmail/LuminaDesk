@@ -6,9 +6,22 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import type { FocusConfig, OnFinish } from "../types";
+import type {
+  FocusConfig,
+  KpmGameSkin,
+  OnFinish,
+  TimerDisplayMode,
+} from "../types";
 import { formatClock, sceneById } from "../lib/data";
+import {
+  countUpMilestones,
+  formatEstimatedEndTime,
+  formatFuzzyClock,
+  resolveTimerFlowState,
+  TIMER_MODE_LABELS,
+} from "../lib/timerDisplay";
 import { Icon } from "./icons";
+import { OrbitCompanion } from "./OrbitCompanion";
 import { TimerRing } from "./TimerRing";
 import { Sparkline } from "./Sparkline";
 import { FocusScene } from "./FocusScene";
@@ -16,11 +29,20 @@ import { FocusScene } from "./FocusScene";
 const clamp = (value: number, min: number, max: number) =>
   Math.min(max, Math.max(min, value));
 
+const matchesPostureWarn = (status?: string) =>
+  status === "slouch" || status === "too_close" || status === "tilt";
+
 export function FocusView({
   config,
   production,
   compact,
   autoSnap,
+  timerDisplayMode = "classic",
+  lowPower = true,
+  kpmGameEnabled = true,
+  kpmGameSkin = "orbit",
+  onCycleTimerMode,
+  onToggleOrbitSkin,
   externalState,
   onFinish,
   onCancel,
@@ -32,6 +54,12 @@ export function FocusView({
   production: boolean;
   compact: boolean;
   autoSnap: boolean;
+  timerDisplayMode?: TimerDisplayMode;
+  lowPower?: boolean;
+  kpmGameEnabled?: boolean;
+  kpmGameSkin?: KpmGameSkin;
+  onCycleTimerMode?: () => void;
+  onToggleOrbitSkin?: () => void;
   externalState?: DesktopState | null;
   onFinish: OnFinish;
   onCancel: () => void;
@@ -49,6 +77,7 @@ export function FocusView({
   const [ghost, setGhost] = useState(false);
   const [postureAlert, setPostureAlert] = useState(false);
   const [postureWatch, setPostureWatch] = useState(false);
+  const [postureReason, setPostureReason] = useState<string | null>(null);
   const [drift, setDrift] = useState(false);
   const [snoozed, setSnoozed] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
@@ -101,6 +130,15 @@ export function FocusView({
     setPaused(externalState.paused);
     setGhost(externalState.ghost);
     setDrift(externalState.driftAlert);
+    setPostureAlert(Boolean(externalState.postureAlert));
+    setPostureWatch(
+      Boolean(
+        externalState.postureEnabled &&
+          (externalState.postureAlert ||
+            matchesPostureWarn(externalState.postureStatus)),
+      ),
+    );
+    setPostureReason(externalState.postureReason ?? null);
     setLive({
       elapsedSec: externalState.elapsedSec,
       keyCount: externalState.keyCount,
@@ -547,7 +585,22 @@ export function FocusView({
 
   const countUp = externalState ? externalState.countUp : config.countUp;
   const remaining = countUp ? elapsed : Math.max(0, durationSec - elapsed);
-  const display = formatClock(remaining);
+  const display =
+    timerDisplayMode === "fuzzy"
+      ? formatFuzzyClock(remaining, elapsed, durationSec, countUp)
+      : formatClock(remaining);
+  const etaLabel = formatEstimatedEndTime(remaining, {
+    paused,
+    countUp,
+    prefix: "预计",
+  });
+  const flowState = resolveTimerFlowState({
+    active: true,
+    paused,
+    countUp,
+    remainingSec: remaining,
+    kpm: telemetry.kpm,
+  });
   const progress = countUp
     ? (elapsed % 900) / 900
     : clamp(elapsed / Math.max(1, durationSec), 0, 1);
@@ -558,6 +611,9 @@ export function FocusView({
   const netInput = externalState
     ? externalState.netInput
     : Math.max(0, Math.round(live.typingKeys / 2.5) - live.deleteCount);
+  const orbitDistance =
+    externalState?.orbitDistance ??
+    Number(((elapsed / 60) * (scene.id === "writing" ? 1.8 : 1.5)).toFixed(1));
   const sessionStart = new Date(Date.now() - elapsed * 1000);
   const startClock = `${String(sessionStart.getHours()).padStart(2, "0")}:${String(
     sessionStart.getMinutes(),
@@ -585,10 +641,18 @@ export function FocusView({
                 : ""}
             </span>
           )}
-          {!production && config.posture && (
+          {(externalState?.postureEnabled ?? config.posture) && (
             <span className={`posture-chip ${postureWatch ? "is-watch" : ""}`}>
               <Icon name="posture" size={12} />
-              {postureWatch ? "坐姿提醒" : "坐姿良好"}
+              {postureAlert
+                ? postureReason ?? "坐姿提醒"
+                : externalState?.postureStatus === "missing_model"
+                  ? "未下载模型"
+                  : externalState?.postureStatus === "uncalibrated"
+                    ? "待坐直定标"
+                    : postureWatch
+                      ? "姿态轻微偏移"
+                      : "坐姿良好"}
             </span>
           )}
         </div>
@@ -671,14 +735,30 @@ export function FocusView({
               size={58}
               stroke={2.6}
               progress={progress}
+              visualMode={timerDisplayMode}
+              phases={!countUp}
+              milestones={countUp ? countUpMilestones(elapsed) : 0}
+              flowState={flowState}
+              lowPower={lowPower}
               className="timer-ring--mini"
             >
               <span className={`cap-pip ${paused ? "is-paused" : ""}`} />
             </TimerRing>
-            <div className="cap-time">
-              <strong>{display}</strong>
-              <span>{paused ? "已暂停" : countUp ? "正计时" : "剩余"}</span>
-            </div>
+            <button
+              type="button"
+              className="cap-time cap-time--btn"
+              onClick={onCycleTimerMode}
+              title={`点击切换计时显示模式（当前：${TIMER_MODE_LABELS[timerDisplayMode]}）`}
+            >
+              <strong className={timerDisplayMode === "fuzzy" ? "is-fuzzy" : ""}>
+                {display}
+              </strong>
+              <span>
+                {paused
+                  ? "已暂停"
+                  : etaLabel ?? (countUp ? "正计时" : "剩余")}
+              </span>
+            </button>
           </div>
           <i className="cap-divider" />
           <div className="cap-stat">
@@ -690,10 +770,16 @@ export function FocusView({
             <span>CPM</span>
             <b>{telemetry.cpm}</b>
           </div>
-          {!production && (
+          {(externalState?.postureEnabled ?? config.posture) && (
             <span
               className={`posture-dot ${postureWatch ? "is-watch" : ""}`}
-              title={postureWatch ? "坐姿提醒：肩颈前倾" : "坐姿良好"}
+              title={
+                postureAlert
+                  ? postureReason ?? "坐姿提醒：肩颈前倾"
+                  : postureWatch
+                    ? "坐姿轻微偏移"
+                    : "坐姿良好"
+              }
             />
           )}
           <button
@@ -781,6 +867,19 @@ export function FocusView({
               />
             </div>
 
+            {kpmGameEnabled && (
+              <OrbitCompanion
+                distance={orbitDistance}
+                kpm={telemetry.kpm}
+                scene={scene.id}
+                paused={paused}
+                lowPower={lowPower}
+                skin={kpmGameSkin}
+                compact
+                onToggleSkin={onToggleOrbitSkin}
+              />
+            )}
+
             <footer className="capsule-panel__foot">
               <span>
                 <i className="rec-dot" />
@@ -800,9 +899,25 @@ export function FocusView({
             <span className="capsule-toast__icon">
               <Icon name="posture" size={16} />
             </span>
-            <div>
+            <div className="capsule-toast__body">
               <b>坐姿微提醒</b>
-              <p>肩颈有点前倾，坐直一点点。</p>
+              <p>{postureReason || "肩颈有点前倾，坐直一点点。"}</p>
+              {syncedMode && (
+                <div className="capsule-toast__actions">
+                  <button
+                    type="button"
+                    onClick={() => void window.luminaDesktop?.snoozePosture?.(0)}
+                  >
+                    已坐直
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void window.luminaDesktop?.snoozePosture?.(5)}
+                  >
+                    5 分钟免扰
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}

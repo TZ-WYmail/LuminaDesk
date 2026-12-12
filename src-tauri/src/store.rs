@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 fn default_interval() -> i64 {
     30
@@ -37,6 +37,8 @@ pub struct Session {
     pub timelapse_frames: i64,
     #[serde(default = "default_interval")]
     pub timelapse_interval: i64,
+    #[serde(default)]
+    pub orbit_distance: f64,
     #[serde(default)]
     pub updated_at: i64,
 }
@@ -83,6 +85,14 @@ CREATE TABLE IF NOT EXISTS todos (
     deleted INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_todos_date ON todos(date_key);
+";
+
+const CREATE_APP_KV_SQL: &str = "
+CREATE TABLE IF NOT EXISTS app_kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
 ";
 
 pub fn open_store(path: &Path) -> Result<Connection, String> {
@@ -141,6 +151,7 @@ pub fn open_store(path: &Path) -> Result<Connection, String> {
         ("timelapse_path", "TEXT"),
         ("timelapse_frames", "INTEGER NOT NULL DEFAULT 0"),
         ("timelapse_interval", "INTEGER NOT NULL DEFAULT 30"),
+        ("orbit_distance", "REAL NOT NULL DEFAULT 0.0"),
         ("updated_at", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !columns.iter().any(|column| column == name) {
@@ -155,6 +166,9 @@ pub fn open_store(path: &Path) -> Result<Connection, String> {
         .map_err(|error| error.to_string())?;
     migration
         .execute_batch(CREATE_TODOS_SQL)
+        .map_err(|error| error.to_string())?;
+    migration
+        .execute_batch(CREATE_APP_KV_SQL)
         .map_err(|error| error.to_string())?;
     if version < SCHEMA_VERSION {
         migration
@@ -185,7 +199,8 @@ pub fn list_sessions(connection: &Connection) -> Result<Vec<Session>, String> {
         .prepare(
             "SELECT id, date_key, start_clock, started_at, minutes, planned, scene,
                     net_input, delete_rate, kpm, cpm, posture, tag,
-                    curve_json, timelapse_path, timelapse_frames, timelapse_interval, updated_at
+                    curve_json, timelapse_path, timelapse_frames, timelapse_interval,
+                    orbit_distance, updated_at
              FROM sessions ORDER BY started_at ASC",
         )
         .map_err(|error| error.to_string())?;
@@ -196,7 +211,7 @@ pub fn list_sessions(connection: &Connection) -> Result<Vec<Session>, String> {
             let raw_path: Option<String> = row.get(14)?;
             let valid_path = raw_path.filter(|p| !p.is_empty() && Path::new(p).exists());
             let started_at_val: i64 = row.get(3)?;
-            let updated_val: i64 = row.get::<_, Option<i64>>(17)?.unwrap_or(started_at_val);
+            let updated_val: i64 = row.get::<_, Option<i64>>(18)?.unwrap_or(started_at_val);
             Ok(Session {
                 id: row.get(0)?,
                 date_key: row.get(1)?,
@@ -215,6 +230,7 @@ pub fn list_sessions(connection: &Connection) -> Result<Vec<Session>, String> {
                 timelapse_path: valid_path,
                 timelapse_frames: row.get::<_, Option<i64>>(15)?.unwrap_or(0),
                 timelapse_interval: row.get::<_, Option<i64>>(16)?.unwrap_or(30),
+                orbit_distance: row.get::<_, Option<f64>>(17)?.unwrap_or(0.0),
                 updated_at: if updated_val > 0 { updated_val } else { started_at_val },
             })
         })
@@ -258,8 +274,9 @@ pub fn save_session(connection: &Connection, session: &Session) -> Result<(), St
             "INSERT INTO sessions
                 (id, date_key, start_clock, started_at, minutes, planned, scene,
                  net_input, delete_rate, kpm, cpm, posture, tag,
-                 curve_json, timelapse_path, timelapse_frames, timelapse_interval, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 curve_json, timelapse_path, timelapse_frames, timelapse_interval,
+                 orbit_distance, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                 date_key=excluded.date_key,
                 start_clock=excluded.start_clock,
@@ -285,6 +302,7 @@ pub fn save_session(connection: &Connection, session: &Session) -> Result<(), St
                     WHEN excluded.timelapse_interval > 0 THEN excluded.timelapse_interval
                     ELSE sessions.timelapse_interval
                 END,
+                orbit_distance=MAX(sessions.orbit_distance, excluded.orbit_distance),
                 updated_at=MAX(sessions.updated_at, excluded.updated_at)",
             params![
                 &session.id,
@@ -304,6 +322,7 @@ pub fn save_session(connection: &Connection, session: &Session) -> Result<(), St
                 &session.timelapse_path,
                 session.timelapse_frames,
                 interval,
+                session.orbit_distance,
                 updated_at,
             ],
         )
@@ -547,6 +566,39 @@ pub fn merge_sync_data(
     Ok((session_changes, todo_changes))
 }
 
+pub fn get_kv(connection: &Connection, key: &str) -> Result<Option<String>, String> {
+    match connection.query_row(
+        "SELECT value FROM app_kv WHERE key = ?1",
+        params![key],
+        |row| row.get::<_, String>(0),
+    ) {
+        Ok(value) => Ok(Some(value)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub fn set_kv(connection: &Connection, key: &str, value: &str) -> Result<(), String> {
+    connection
+        .execute(
+            "INSERT INTO app_kv (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at",
+            params![key, value, now_millis()],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub fn delete_kv(connection: &Connection, key: &str) -> Result<(), String> {
+    connection
+        .execute("DELETE FROM app_kv WHERE key = ?1", params![key])
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -662,6 +714,7 @@ mod tests {
             timelapse_path: Some("/remote/evil.mp4".into()),
             timelapse_frames: 50,
             timelapse_interval: 30,
+            orbit_distance: 14.2,
             updated_at: now_millis() + 5000,
         };
         let remote_todo = TodoItem {
@@ -698,6 +751,15 @@ mod tests {
         delete_todo(&conn, "t-1").unwrap();
         assert!(list_todos(&conn, false).unwrap().is_empty());
         assert_eq!(list_todos(&conn, true).unwrap().len(), 1);
+
+        assert_eq!(get_kv(&conn, "posture_baseline").unwrap(), None);
+        set_kv(&conn, "posture_baseline", r#"{"noseY":0.42}"#).unwrap();
+        assert_eq!(
+            get_kv(&conn, "posture_baseline").unwrap().as_deref(),
+            Some(r#"{"noseY":0.42}"#)
+        );
+        delete_kv(&conn, "posture_baseline").unwrap();
+        assert_eq!(get_kv(&conn, "posture_baseline").unwrap(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

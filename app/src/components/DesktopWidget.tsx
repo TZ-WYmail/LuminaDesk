@@ -26,10 +26,12 @@ import {
   weekTotals,
 } from "../lib/data";
 import { BrandMark, Icon } from "./icons";
+import { OrbitCompanion } from "./OrbitCompanion";
 import { TodayRhythmChart } from "./TodayRhythmChart";
 
 export function DesktopWidget() {
   const [state, setState] = useState<DesktopState | null>(null);
+  const [settings, setSettings] = useState<Settings>(() => readStoredSettings());
   const [sessions, setSessions] = useState<Session[]>([]);
   const [recovery, setRecovery] = useState<RecoveryRecord | null>(null);
   const [todayStamp, setTodayStamp] = useState(() => dateKey(new Date()));
@@ -51,6 +53,7 @@ export function DesktopWidget() {
     const onStorage = (event: StorageEvent) => {
       if (event.key === SETTINGS_STORAGE_KEY) {
         settingsCache = readStoredSettings();
+        setSettings(settingsCache);
         apply();
       }
     };
@@ -67,6 +70,7 @@ export function DesktopWidget() {
 
     const unsub = api?.onSettingsUpdated?.((payload) => {
       settingsCache = { ...readStoredSettings(), ...(payload as Partial<Settings>) };
+      setSettings(settingsCache);
       apply();
     });
     const unsubTheme = api?.onAdaptiveTheme?.((theme) => {
@@ -367,6 +371,36 @@ export function DesktopWidget() {
                 <b>{state.cpm}</b>
               </div>
             </div>
+
+            {(settings.kpmGameEnabled ?? true) && (
+              <OrbitCompanion
+                distance={state.orbitDistance ?? 0}
+                kpm={state.kpm}
+                deleteRate={state.deleteRate}
+                scene={state.scene}
+                paused={state.paused}
+                lowPower={settings.lowPower}
+                skin={settings.kpmGameSkin ?? "orbit"}
+                compact
+                onToggleSkin={() => {
+                  const nextSkin =
+                    (settings.kpmGameSkin ?? "orbit") === "orbit"
+                      ? "terrarium"
+                      : "orbit";
+                  const nextSettings: Settings = {
+                    ...readStoredSettings(),
+                    ...settings,
+                    kpmGameSkin: nextSkin,
+                  };
+                  setSettings(nextSettings);
+                  window.localStorage.setItem(
+                    SETTINGS_STORAGE_KEY,
+                    JSON.stringify(nextSettings),
+                  );
+                  window.luminaDesktop?.notifySettingsChanged?.(nextSettings);
+                }}
+              />
+            )}
 
             <TodayRhythmChart
               sessions={today.sessions}

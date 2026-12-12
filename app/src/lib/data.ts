@@ -97,6 +97,10 @@ export const DEFAULT_SETTINGS: Settings = {
   compactFocus: true,
   timelapse: true,
   posture: true,
+  timerDisplayMode: "classic",
+  restAudioCue: true,
+  kpmGameEnabled: true,
+  kpmGameSkin: "orbit",
 };
 
 export const SETTINGS_STORAGE_KEY = "luminadesk.settings";
@@ -540,9 +544,10 @@ export function totalsForDay(day: DayRecord | undefined) {
     (sum, session) => sum + session.netInput * session.deleteRate,
     0,
   );
-  const posture = day.sessions.length
-    ? day.sessions.reduce((sum, session) => sum + session.posture, 0) /
-      day.sessions.length
+  const postureSessions = day.sessions.filter((session) => session.posture > 0);
+  const posture = postureSessions.length
+    ? postureSessions.reduce((sum, session) => sum + session.posture, 0) /
+      postureSessions.length
     : 0;
   return {
     minutes: day.minutes,
@@ -593,6 +598,7 @@ export function createSessionFromRecap(recap: RecapData, scene: SceneId): Sessio
     curve: recap.curve,
     timelapseFrames: recap.timelapseFrames,
     timelapseInterval: recap.timelapseInterval ?? 30,
+    orbitDistance: recap.orbitDistance ?? 0,
     updatedAt: now.getTime(),
   };
 }
@@ -615,6 +621,9 @@ export function createLiveRecap(
     timelapseFrames?: number;
     timelapseInterval?: number;
     hasTimelapse?: boolean;
+    orbitDistance?: number;
+    postureScore?: number;
+    postureAlerts?: number;
   },
 ): RecapData {
   const scene = sceneById(sceneId);
@@ -643,7 +652,12 @@ export function createLiveRecap(
   const deleteRate = stats
     ? stats.deleteRate
     : Number((0.055 + rng() * 0.12 + variance * 0.18).toFixed(3));
-  const postureScore = stats ? 0 : Math.round(82 + rng() * 16);
+  const postureScore =
+    meta?.postureScore !== undefined
+      ? meta.postureScore
+      : stats
+        ? 0
+        : Math.round(82 + rng() * 16);
   const kpm = stats
     ? Math.round(stats.kpm)
     : Math.round(scene.baseKpm * (0.86 + rng() * 0.24));
@@ -726,7 +740,13 @@ export function createLiveRecap(
             : `输出曲线整体平稳，波动很小。第 ${markerMinute} 分钟有一次短暂停顿，更像是在思考而不是分心。保持这个节奏，下一轮可以适当加长 10 分钟。`;
 
   const postureNote = stats
-    ? "本轮未开启坐姿监测。正式版接入摄像头后，这里会给出体态建议。"
+    ? postureScore > 0
+      ? postureScore >= 92
+        ? `本轮坐姿达标率 ${postureScore}%，视距与双肩平衡维持得很好。`
+        : `本轮坐姿达标率 ${postureScore}%（提醒 ${
+            meta?.postureAlerts ?? Math.max(1, Math.round((100 - postureScore) / 6))
+          } 次），休息时段可做一组肩颈微瑜伽。`
+      : "本轮未开启或未完成坐姿定标；可在专注面板或设置中校准后启用。"
     : postureScore >= 93
       ? `坐姿达标率 ${postureScore}%，本轮没有触发提醒。屏幕高度和视线保持得不错。`
       : `本轮触发 ${Math.max(1, Math.round((100 - postureScore) / 5))} 次低头提醒，多集中在中后段。休息时做一组颈椎后仰拉伸，再把屏幕抬高约 3 厘米。`;
@@ -772,6 +792,8 @@ export function createLiveRecap(
       resolvedFrames > 0 ? Math.max(1, Number((resolvedFrames / 24).toFixed(1))) : 0,
     timelapseInterval: meta?.timelapseInterval ?? 30,
     hasTimelapse: meta?.hasTimelapse ?? resolvedFrames > 0,
+    orbitDistance:
+      meta?.orbitDistance ?? Number((Math.max(1, minutes) * 1.4).toFixed(1)),
   };
 }
 
@@ -824,6 +846,8 @@ export function buildRecapFromSession(session: Session): RecapData {
       timelapseFrames: frames,
       timelapseInterval: session.timelapseInterval ?? 30,
       hasTimelapse,
+      orbitDistance: session.orbitDistance ?? 0,
+      postureScore: session.posture ?? 0,
     },
   );
   return {

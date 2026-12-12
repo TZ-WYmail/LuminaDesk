@@ -670,6 +670,10 @@ impl SyncConfig {
 }
 
 fn dropbox_curl(url: &str, max_time: &str) -> Result<Command, String> {
+    proxy_curl(url, max_time)
+}
+
+pub(crate) fn proxy_curl(url: &str, max_time: &str) -> Result<Command, String> {
     let mut curl = Command::new("curl");
     curl.args(["-q", "-sS", "--connect-timeout", "8", "--max-time", max_time, url]);
 
@@ -1001,6 +1005,7 @@ mod tests {
                 timelapse_path: Some(local_mp4.to_string_lossy().to_string()),
                 timelapse_frames: 60,
                 timelapse_interval: 30,
+                orbit_distance: 0.0,
                 updated_at: 5000,
             },
         )

@@ -9,13 +9,23 @@ import {
 import type { SceneId, Settings } from "../types";
 import {
   applyThemeVars,
-  DEFAULT_SETTINGS,
   formatClock,
   readStoredSettings,
   SCENES,
   sceneById,
   SETTINGS_STORAGE_KEY,
 } from "../lib/data";
+import {
+  countUpMilestones,
+  cycleTimerDisplayMode,
+  formatEstimatedEndTime,
+  formatFuzzyClock,
+  normalizeTimerDisplayMode,
+  resolveTimerFlowState,
+  TIMER_MODE_LABELS,
+} from "../lib/timerDisplay";
+import { getActiveBreakProgress, getRoutineById } from "../lib/restRoutines";
+import { resolveOrbitStatus } from "../lib/kpmGame";
 import { Icon } from "./icons";
 import { TimerRing } from "./TimerRing";
 
@@ -49,6 +59,7 @@ const DEFAULT_STATE: DesktopState = {
 
 export function TimerWidget() {
   const [state, setState] = useState<DesktopState>(DEFAULT_STATE);
+  const [settings, setSettings] = useState<Settings>(() => readStoredSettings());
   const [presetsOpen, setPresetsOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const dragRef = useRef<{
@@ -68,6 +79,7 @@ export function TimerWidget() {
     const onStorage = (event: StorageEvent) => {
       if (event.key === SETTINGS_STORAGE_KEY) {
         settingsCache = readStoredSettings();
+        setSettings(settingsCache);
         apply();
       }
     };
@@ -84,6 +96,7 @@ export function TimerWidget() {
 
     const unsubSettings = api?.onSettingsUpdated?.((payload) => {
       settingsCache = { ...readStoredSettings(), ...(payload as Partial<Settings>) };
+      setSettings(settingsCache);
       apply();
     });
     const unsubTheme = api?.onAdaptiveTheme?.((theme) => {
@@ -128,12 +141,17 @@ export function TimerWidget() {
 
   const driftVisible =
     state.mode === "focusing" && state.driftAlert && !state.ghost;
+  const postureAlertVisible =
+    state.mode === "focusing" &&
+    Boolean(state.postureEnabled) &&
+    Boolean(state.postureAlert) &&
+    !state.ghost;
 
   useEffect(() => {
     window.luminaDesktop?.setTimerExpanded?.(
-      (state.mode === "idle" && presetsOpen) || driftVisible,
+      (state.mode === "idle" && presetsOpen) || driftVisible || postureAlertVisible,
     );
-  }, [driftVisible, presetsOpen, state.mode]);
+  }, [driftVisible, postureAlertVisible, presetsOpen, state.mode]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -220,6 +238,20 @@ export function TimerWidget() {
     }
   };
 
+  const timerMode = normalizeTimerDisplayMode(settings.timerDisplayMode);
+
+  const cycleTimerMode = () => {
+    const nextMode = cycleTimerDisplayMode(timerMode);
+    const nextSettings: Settings = {
+      ...readStoredSettings(),
+      ...settings,
+      timerDisplayMode: nextMode,
+    };
+    setSettings(nextSettings);
+    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(nextSettings));
+    window.luminaDesktop?.notifySettingsChanged?.(nextSettings);
+  };
+
   const scene = sceneById(state.scene);
   const isFocusing = state.mode === "focusing";
   const isResting = state.mode === "resting";
@@ -231,26 +263,75 @@ export function TimerWidget() {
   const restRemaining = Math.max(0, state.restTotalSec - state.restElapsedSec);
 
   const clockText = isFocusing
-    ? formatClock(focusRemaining)
+    ? timerMode === "fuzzy"
+      ? formatFuzzyClock(
+          focusRemaining,
+          state.elapsedSec,
+          state.plannedSec,
+          state.countUp,
+        )
+      : formatClock(focusRemaining)
     : isResting
       ? formatClock(restRemaining)
       : state.countUp
         ? "00:00"
         : formatClock(state.durationMin * 60);
 
+  const etaLabel = isFocusing
+    ? formatEstimatedEndTime(focusRemaining, {
+        paused: state.paused,
+        countUp: state.countUp,
+        prefix: "预计",
+      })
+    : isResting
+      ? formatEstimatedEndTime(restRemaining, {
+          paused: state.paused,
+          prefix: "恢复",
+        })
+      : null;
+
   const subLabel = isFocusing
     ? state.paused
       ? "已暂停"
-      : state.countUp
-        ? "正计时"
-        : "剩余"
+      : etaLabel
+        ? `${state.countUp ? "正计时" : "剩余"} · ${etaLabel}`
+        : state.countUp
+          ? "正计时"
+          : "剩余"
     : isResting
       ? state.paused
         ? "休息暂停"
-        : "剩余休息"
+        : etaLabel
+          ? `休息 · ${etaLabel}`
+          : "剩余休息"
       : state.countUp
         ? "正计时"
-        : "专注时长";
+        : `专注时长 · ${TIMER_MODE_LABELS[timerMode]}`;
+
+  const flowState = resolveTimerFlowState({
+    active: isFocusing,
+    paused: state.paused,
+    countUp: state.countUp,
+    remainingSec: focusRemaining,
+    kpm: state.kpm,
+  });
+
+  const restRoutine = isResting ? getRoutineById(state.restRoutineId) : null;
+  const restStepInfo =
+    isResting && restRoutine
+      ? getActiveBreakProgress(restRoutine, state.restTotalSec, state.restElapsedSec)
+      : null;
+
+  const orbitStatus =
+    isFocusing && (settings.kpmGameEnabled ?? true)
+      ? resolveOrbitStatus({
+          distance: state.orbitDistance ?? 0,
+          kpm: state.kpm,
+          deleteRate: state.deleteRate,
+          scene: state.scene,
+          paused: state.paused,
+        })
+      : null;
 
   const progress = isFocusing
     ? state.countUp
@@ -341,6 +422,11 @@ export function TimerWidget() {
               stroke={3}
               progress={progress}
               tone={isResting ? "rest" : "accent"}
+              visualMode={isResting ? "classic" : timerMode}
+              phases={isFocusing && !state.countUp}
+              milestones={isFocusing && state.countUp ? countUpMilestones(state.elapsedSec) : 0}
+              flowState={flowState}
+              lowPower={settings.lowPower}
               className="timer-ring--mini"
             >
               <span
@@ -349,10 +435,18 @@ export function TimerWidget() {
                 }`}
               />
             </TimerRing>
-            <div className="tw-clock">
-              <strong>{clockText}</strong>
+            <button
+              type="button"
+              className="tw-clock tw-clock--btn"
+              data-no-drag
+              onClick={cycleTimerMode}
+              title={`点击切换计时表盘（当前：${TIMER_MODE_LABELS[timerMode]}）`}
+            >
+              <strong className={timerMode === "fuzzy" && isFocusing ? "is-fuzzy" : ""}>
+                {clockText}
+              </strong>
               <span>{subLabel}</span>
-            </div>
+            </button>
           </div>
 
           <div className="tw-controls">
@@ -378,6 +472,7 @@ export function TimerWidget() {
                         scene: state.scene,
                         countUp: state.countUp,
                         timelapse: state.timelapseEnabled ?? true,
+                        posture: state.postureEnabled ?? true,
                       },
                       false,
                     );
@@ -391,6 +486,21 @@ export function TimerWidget() {
 
             {isFocusing && (
               <>
+                {state.postureEnabled && (state.postureScore ?? 0) > 0 && (
+                  <div
+                    className={`tw-mini-posture ${
+                      state.postureAlert ? "is-alert" : ""
+                    }`}
+                    title={
+                      state.postureAlert
+                        ? state.postureReason || "需要调整坐姿"
+                        : `本轮坐姿达标率 ${state.postureScore}%`
+                    }
+                  >
+                    <span>体态</span>
+                    <b>{state.postureScore}%</b>
+                  </div>
+                )}
                 <div className="tw-mini-kpm" title="最近 60 秒按键频率">
                   <span>KPM</span>
                   <b>{state.kpm}</b>
@@ -447,6 +557,33 @@ export function TimerWidget() {
             )}
           </div>
         </div>
+
+        {isResting && restRoutine && restStepInfo && (
+          <div className="tw-rest-cue-bar" data-no-drag>
+            <button
+              type="button"
+              className="tw-rest-cue-main"
+              onClick={() => window.luminaDesktop?.openMain?.("rest")}
+              title="打开全屏休息伴学跟做页"
+            >
+              <span className="tw-rest-cue-tag">
+                {restRoutine.shortTitle} {restStepInfo.stepIndex + 1}/
+                {restStepInfo.steps.length}
+              </span>
+              <b>{restStepInfo.step.title}</b>
+              <em>{formatClock(restStepInfo.stepRemainingSec)}</em>
+            </button>
+            <button
+              type="button"
+              className="tw-rest-cue-shuffle"
+              onClick={() => void window.luminaDesktop?.shuffleRestRoutine?.()}
+              title="换一套休息引导"
+              aria-label="换一套休息引导"
+            >
+              <Icon name="refresh" size={11} />
+            </button>
+          </div>
+        )}
 
         {isIdle && state.latestFinished && !presetsOpen && (
           <div className="tw-finished-bar">
@@ -536,7 +673,7 @@ export function TimerWidget() {
           </div>
         )}
 
-        {driftVisible && (
+        {driftVisible && !postureAlertVisible && (
           <div className="tw-drawer tw-drift">
             <div className="tw-drift-copy">
               <b>节奏慢下来了</b>
@@ -558,6 +695,44 @@ export function TimerWidget() {
                 继续聚焦
               </button>
             </div>
+          </div>
+        )}
+
+        {postureAlertVisible && (
+          <div className="tw-drawer tw-drift tw-posture">
+            <div className="tw-drift-copy">
+              <b>坐姿守护提醒</b>
+              <span>{state.postureReason || "肩颈偏斜持续超过 15 秒，稍微坐直吧"}</span>
+            </div>
+            <div className="tw-drift-actions">
+              <button
+                type="button"
+                className="tw-chip"
+                onClick={() => void window.luminaDesktop?.snoozePosture?.(5)}
+              >
+                5 分钟免扰
+              </button>
+              <button
+                type="button"
+                className="tw-chip tw-chip--accent"
+                onClick={() => void window.luminaDesktop?.snoozePosture?.(0)}
+              >
+                已坐直
+              </button>
+            </div>
+          </div>
+        )}
+
+        {orbitStatus && (
+          <div
+            className={`tw-orbit-track is-${orbitStatus.band}`}
+            title={`${orbitStatus.waypoint.name} · ${orbitStatus.distance.toFixed(1)} ly (${orbitStatus.bandLabel})`}
+          >
+            <i
+              style={{
+                width: `${Math.max(6, Math.round(orbitStatus.progressToNext * 100))}%`,
+              }}
+            />
           </div>
         )}
       </div>

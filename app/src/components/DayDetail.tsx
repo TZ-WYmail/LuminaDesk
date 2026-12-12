@@ -166,9 +166,9 @@ export function DayDetail({
                 <em>%</em>
               </div>
               <div>
-                <span>{production ? "平均鼠标频率" : "坐姿达标"}</span>
-                <b>{production ? totals.cpm : totals.posture}</b>
-                <em>{production ? "CPM" : "%"}</em>
+                <span>{production && totals.posture === 0 ? "平均鼠标频率" : "坐姿达标"}</span>
+                <b>{production && totals.posture === 0 ? totals.cpm : totals.posture}</b>
+                <em>{production && totals.posture === 0 ? "CPM" : "%"}</em>
               </div>
               <div>
                 <span>平均键盘频率</span>

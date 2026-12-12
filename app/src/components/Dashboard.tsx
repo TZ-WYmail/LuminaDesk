@@ -4,8 +4,16 @@ import type {
   FocusConfig,
   SceneId,
   Session,
+  TimerDisplayMode,
   TodoItem,
 } from "../types";
+import {
+  countUpMilestones,
+  formatEstimatedEndTime,
+  formatFuzzyClock,
+  resolveTimerFlowState,
+  TIMER_MODE_LABELS,
+} from "../lib/timerDisplay";
 import {
   formatClock,
   formatDateCN,
@@ -49,6 +57,10 @@ export function Dashboard({
   webFocusing = false,
   syncConfig,
   requestedDayKey,
+  timerDisplayMode = "classic",
+  lowPower = true,
+  postureRevision = 0,
+  onCycleTimerMode,
   onClearRequestedDayKey,
   onChangeConfig,
   onStart,
@@ -60,6 +72,7 @@ export function Dashboard({
   onDeleteTodo,
   onOpenSessionRecap,
   onOpenSync,
+  onOpenPostureCalib,
   onOpenSettings,
   onPreviewRecap,
   onToast,
@@ -72,6 +85,10 @@ export function Dashboard({
   webFocusing?: boolean;
   syncConfig?: SyncConfigPublic | null;
   requestedDayKey?: string | null;
+  timerDisplayMode?: TimerDisplayMode;
+  lowPower?: boolean;
+  postureRevision?: number;
+  onCycleTimerMode?: () => void;
   onClearRequestedDayKey?: () => void;
   onChangeConfig: (patch: Partial<FocusConfig>) => void;
   onStart: () => void;
@@ -83,6 +100,7 @@ export function Dashboard({
   onDeleteTodo: (id: string) => Promise<void> | void;
   onOpenSessionRecap: (session: Session) => void;
   onOpenSync: () => void;
+  onOpenPostureCalib?: () => void;
   onOpenSettings: () => void;
   onPreviewRecap: () => void;
   onToast: (message: string) => void;
@@ -91,6 +109,7 @@ export function Dashboard({
   const [selectedDay, setSelectedDay] = useState<DayRecord | null>(null);
   const [timelapseSession, setTimelapseSession] = useState<Session | null>(null);
   const [tlInterval, setTlInterval] = useState<number>(30);
+  const [postureReady, setPostureReady] = useState<boolean>(false);
 
   const today = days[days.length - 1];
   const totals = totalsForDay(today);
@@ -110,7 +129,13 @@ export function Dashboard({
         if (cfg?.intervalSec) setTlInterval(cfg.intervalSec);
       })
       .catch(() => undefined);
-  }, []);
+    window.luminaDesktop
+      ?.getPostureStatus?.()
+      .then((st) => {
+        setPostureReady(Boolean(st?.hasBaseline && st?.modelReady && st?.runtimeReady));
+      })
+      .catch(() => undefined);
+  }, [postureRevision]);
 
   useEffect(() => {
     if (!requestedDayKey) return;
@@ -180,6 +205,12 @@ export function Dashboard({
   };
 
   const isFocusing = desktopState?.mode === "focusing" || webFocusing;
+  const liveRemainingSec =
+    desktopState?.mode === "focusing"
+      ? desktopState.countUp
+        ? desktopState.elapsedSec
+        : Math.max(0, desktopState.plannedSec - desktopState.elapsedSec)
+      : config.durationMin * 60;
   const focusProgress =
     desktopState?.mode === "focusing"
       ? desktopState.countUp
@@ -188,12 +219,34 @@ export function Dashboard({
       : 0.35;
   const focusClock =
     desktopState?.mode === "focusing"
-      ? formatClock(
-          desktopState.countUp
-            ? desktopState.elapsedSec
-            : Math.max(0, desktopState.plannedSec - desktopState.elapsedSec),
-        )
+      ? timerDisplayMode === "fuzzy"
+        ? formatFuzzyClock(
+            liveRemainingSec,
+            desktopState.elapsedSec,
+            desktopState.plannedSec,
+            desktopState.countUp,
+          )
+        : formatClock(liveRemainingSec)
       : formatClock(config.durationMin * 60);
+  const focusEta =
+    desktopState?.mode === "focusing"
+      ? formatEstimatedEndTime(liveRemainingSec, {
+          paused: desktopState.paused,
+          countUp: desktopState.countUp,
+          prefix: "预计",
+        })
+      : formatEstimatedEndTime(config.durationMin * 60, {
+          paused: false,
+          countUp: config.countUp,
+          prefix: "若现在开始",
+        });
+  const focusFlowState = resolveTimerFlowState({
+    active: desktopState?.mode === "focusing",
+    paused: desktopState?.paused,
+    countUp: desktopState?.countUp,
+    remainingSec: liveRemainingSec,
+    kpm: desktopState?.kpm,
+  });
 
   const syncConnected = Boolean(
     syncConfig &&
@@ -340,6 +393,7 @@ export function Dashboard({
                   {(desktopState?.mode === "focusing"
                     ? desktopState.cpm
                     : totals.cpm) || 0}
+                  {totals.posture > 0 ? ` · 坐姿 ${totals.posture}%` : ""}
                 </div>
               </article>
             ) : (
@@ -481,14 +535,42 @@ export function Dashboard({
             <>
               <div className="setup-head">
                 <h2>{desktopState?.paused ? "专注已暂停" : "当前正在专注"}</h2>
-                <span>LIVE FOCUS</span>
+                <button
+                  type="button"
+                  className="setup-mode-chip"
+                  onClick={onCycleTimerMode}
+                  title="切换计时表盘视觉（精确读秒 / 柔和模糊 / 微光液面）"
+                >
+                  {TIMER_MODE_LABELS[timerDisplayMode]}
+                </button>
               </div>
 
               <div className="setup-timer">
-                <TimerRing progress={focusProgress} size={116} stroke={3.2}>
-                  <span className="setup-time">{focusClock}</span>
+                <TimerRing
+                  progress={focusProgress}
+                  size={116}
+                  stroke={3.2}
+                  visualMode={timerDisplayMode}
+                  phases={!desktopState?.countUp}
+                  milestones={
+                    desktopState?.countUp
+                      ? countUpMilestones(desktopState.elapsedSec)
+                      : 0
+                  }
+                  flowState={focusFlowState}
+                  lowPower={lowPower}
+                >
+                  <span
+                    className={`setup-time ${
+                      timerDisplayMode === "fuzzy" ? "is-fuzzy" : ""
+                    }`}
+                  >
+                    {focusClock}
+                  </span>
                   <span className="setup-time__label">
-                    {desktopState?.countUp ? "正计时" : "本轮剩余"}
+                    {desktopState?.paused
+                      ? "已暂停"
+                      : focusEta ?? (desktopState?.countUp ? "正计时" : "本轮剩余")}
                   </span>
                 </TimerRing>
               </div>
@@ -516,6 +598,26 @@ export function Dashboard({
                       : "未开启"}
                   </b>
                 </div>
+                {desktopState?.postureEnabled && (
+                  <div>
+                    <span>坐姿守护</span>
+                    <b>
+                      {desktopState.postureAlert
+                        ? desktopState.postureReason || "需要调整"
+                        : desktopState.postureStatus === "ok"
+                          ? `良好 (${desktopState.postureScore ?? 100}%)`
+                          : desktopState.postureStatus === "missing_model"
+                            ? "未下载模型"
+                            : desktopState.postureStatus === "uncalibrated"
+                              ? "待坐直定标"
+                              : desktopState.postureStatus === "paused"
+                                ? "已暂停"
+                                : desktopState.postureStatus === "away"
+                                  ? "离座待机"
+                                  : "监测中"}
+                    </b>
+                  </div>
+                )}
               </div>
 
               <div className="live-focus-actions">
@@ -575,7 +677,14 @@ export function Dashboard({
             <>
               <div className="setup-head">
                 <h2>开始专注</h2>
-                <span>SESSION SETUP</span>
+                <button
+                  type="button"
+                  className="setup-mode-chip"
+                  onClick={onCycleTimerMode}
+                  title="切换计时表盘视觉（精确读秒 / 柔和模糊 / 微光液面）"
+                >
+                  {TIMER_MODE_LABELS[timerDisplayMode]}
+                </button>
               </div>
 
               <div className="setup-timer">
@@ -583,6 +692,9 @@ export function Dashboard({
                   progress={config.countUp ? 0.32 : 0.015}
                   size={112}
                   stroke={3}
+                  visualMode={timerDisplayMode}
+                  phases={!config.countUp}
+                  lowPower={lowPower}
                 >
                   <span className="setup-time">
                     {config.countUp
@@ -590,7 +702,9 @@ export function Dashboard({
                       : formatClock(config.durationMin * 60)}
                   </span>
                   <span className="setup-time__label">
-                    {config.countUp ? "正计时" : "专注时长"}
+                    {config.countUp
+                      ? "正计时"
+                      : focusEta ?? "专注时长"}
                   </span>
                 </TimerRing>
               </div>
@@ -738,22 +852,39 @@ export function Dashboard({
                     label="桌面延时摄影"
                   />
                 </div>
-                {!production && (
-                  <div className="toggle-row">
-                    <span className="toggle-row__icon">
-                      <Icon name="posture" size={15} />
+                <div className="toggle-row">
+                  <span className="toggle-row__icon">
+                    <Icon name="posture" size={15} />
+                  </span>
+                  <div className="toggle-row__copy">
+                    <b>实时坐姿监测</b>
+                    <span>
+                      {onOpenPostureCalib ? (
+                        <button
+                          type="button"
+                          className="lapse-interval-chip"
+                          onClick={onOpenPostureCalib}
+                          title="校准标准坐姿与准备本地 ONNX 模型"
+                        >
+                          {postureReady ? "已定标 · 重校" : "待校准模型"}
+                        </button>
+                      ) : (
+                        "端侧推理"
+                      )}{" "}
+                      · 画面不落盘
                     </span>
-                    <div className="toggle-row__copy">
-                      <b>实时坐姿监测</b>
-                      <span>端侧推理 · 画面不落盘</span>
-                    </div>
-                    <Toggle
-                      checked={config.posture}
-                      onChange={(posture) => onChangeConfig({ posture })}
-                      label="实时坐姿监测"
-                    />
                   </div>
-                )}
+                  <Toggle
+                    checked={config.posture}
+                    onChange={(posture) => {
+                      onChangeConfig({ posture });
+                      if (posture && production && !postureReady && onOpenPostureCalib) {
+                        onOpenPostureCalib();
+                      }
+                    }}
+                    label="实时坐姿监测"
+                  />
+                </div>
               </div>
 
               <button className="start-btn" type="button" onClick={onStart}>

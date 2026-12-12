@@ -42,7 +42,9 @@ export type IconName =
   | "folder"
   | "link"
   | "chevron-left"
-  | "layout";
+  | "layout"
+  | "volume"
+  | "volume-x";
 
 const paths: Record<IconName, ReactNode> = {
   settings: (
@@ -245,6 +247,19 @@ const paths: Record<IconName, ReactNode> = {
     <>
       <rect x="3" y="4" width="18" height="16" rx="2.5" />
       <path d="M3 9h18M9 9v11" />
+    </>
+  ),
+  volume: (
+    <>
+      <path d="M11 5 6 9H3v6h3l5 4z" />
+      <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+      <path d="M18.5 6a8.5 8.5 0 0 1 0 12" />
+    </>
+  ),
+  "volume-x": (
+    <>
+      <path d="M11 5 6 9H3v6h3l5 4z" />
+      <path d="m16 9 5 6M21 9l-5 6" />
     </>
   ),
 };

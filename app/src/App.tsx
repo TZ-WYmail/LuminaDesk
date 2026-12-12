@@ -34,6 +34,11 @@ import { DesktopTitleBar } from "./components/DesktopTitleBar";
 import { QAReview } from "./components/QAReview";
 import { RecoveryPrompt } from "./components/RecoveryPrompt";
 import { DropboxSyncModal } from "./components/DropboxSyncModal";
+import { PostureCalibrationModal } from "./components/PostureCalibrationModal";
+import {
+  cycleTimerDisplayMode,
+  normalizeTimerDisplayMode,
+} from "./lib/timerDisplay";
 import { Icon } from "./components/icons";
 
 const CONFIG_KEY = "luminadesk.config";
@@ -158,6 +163,9 @@ function recapFromFinished(payload: FinishedSessionPayload): RecapData {
       timelapseFrames: frames,
       timelapseInterval: payload.session.timelapseInterval ?? 30,
       hasTimelapse,
+      orbitDistance: payload.orbitDistance ?? payload.session.orbitDistance ?? 0,
+      postureScore: payload.postureScore ?? payload.session.posture ?? 0,
+      postureAlerts: payload.postureAlerts ?? 0,
     },
   );
 }
@@ -195,11 +203,14 @@ export default function App() {
   );
   const [settingsOpen, setSettingsOpen] = useState(params.has("settings"));
   const [syncOpen, setSyncOpen] = useState(params.has("sync"));
+  const [postureOpen, setPostureOpen] = useState(false);
+  const [postureRevision, setPostureRevision] = useState(0);
   const [qaOpen, setQaOpen] = useState(params.has("qa"));
   const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
   const latestRecapRef = useRef<RecapData | null>(null);
   const prevDesktopModeRef = useRef<string | null>(null);
+  const skipSettingsBroadcastRef = useRef(false);
 
   const hasNativeTodos = Boolean(window.luminaDesktop?.listTodos);
   const localSessions = productionMode ? remoteSessions : added;
@@ -387,6 +398,8 @@ export default function App() {
         setSyncOpen(true);
       } else if (target === "focus") {
         setView("focus");
+      } else if (target === "rest") {
+        setView("rest");
       } else {
         setView("dashboard");
       }
@@ -434,10 +447,37 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const api = window.luminaDesktop;
+    const unsubSettings = api?.onSettingsUpdated?.((payload) => {
+      skipSettingsBroadcastRef.current = true;
+      setSettings((prev) => ({
+        ...prev,
+        ...(payload as Partial<Settings>),
+      }));
+    });
+    return () => {
+      unsubSettings?.();
+    };
+  }, []);
+
+  useEffect(() => {
     window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
     applyThemeVars(settings, adaptiveTheme);
+    if (skipSettingsBroadcastRef.current) {
+      skipSettingsBroadcastRef.current = false;
+      return;
+    }
     window.luminaDesktop?.notifySettingsChanged?.(settings);
   }, [adaptiveTheme, settings]);
+
+  const cycleTimerMode = useCallback(() => {
+    setSettings((prev) => ({
+      ...prev,
+      timerDisplayMode: cycleTimerDisplayMode(
+        normalizeTimerDisplayMode(prev.timerDisplayMode),
+      ),
+    }));
+  }, []);
 
   useEffect(() => {
     window.localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
@@ -637,6 +677,7 @@ export default function App() {
           scene: config.scene,
           countUp: config.countUp,
           timelapse: config.timelapse,
+          posture: config.posture,
         },
         settings.compactFocus,
       );
@@ -650,6 +691,7 @@ export default function App() {
     config.breakMin,
     config.countUp,
     config.durationMin,
+    config.posture,
     config.scene,
     config.timelapse,
     desktopWidget,
@@ -781,6 +823,10 @@ export default function App() {
             webFocusing={!desktopWidget && webFocusing}
             syncConfig={syncConfig}
             requestedDayKey={requestedDayKey}
+            timerDisplayMode={normalizeTimerDisplayMode(settings.timerDisplayMode)}
+            lowPower={settings.lowPower}
+            postureRevision={postureRevision}
+            onCycleTimerMode={cycleTimerMode}
             onClearRequestedDayKey={() => setRequestedDayKey(null)}
             onChangeConfig={changeConfig}
             onStart={startFocus}
@@ -809,6 +855,7 @@ export default function App() {
             onDeleteTodo={handleDeleteTodo}
             onOpenSessionRecap={openSessionRecap}
             onOpenSync={() => setSyncOpen(true)}
+            onOpenPostureCalib={() => setPostureOpen(true)}
             onOpenSettings={() => setSettingsOpen(true)}
             onPreviewRecap={previewRecap}
             onToast={showToast}
@@ -834,6 +881,20 @@ export default function App() {
             production={productionMode}
             compact={isCompact}
             autoSnap={settings.autoSnap}
+            timerDisplayMode={normalizeTimerDisplayMode(settings.timerDisplayMode)}
+            lowPower={settings.lowPower}
+            kpmGameEnabled={settings.kpmGameEnabled ?? true}
+            kpmGameSkin={settings.kpmGameSkin ?? "orbit"}
+            onCycleTimerMode={cycleTimerMode}
+            onToggleOrbitSkin={() =>
+              setSettings((prev) => ({
+                ...prev,
+                kpmGameSkin:
+                  (prev.kpmGameSkin ?? "orbit") === "orbit"
+                    ? "terrarium"
+                    : "orbit",
+              }))
+            }
             externalState={desktopWidget ? desktopState : null}
             onFinish={handleFinish}
             onCancel={cancelFocus}
@@ -862,6 +923,7 @@ export default function App() {
       {view === "rest" && (
         <RestView
           minutes={desktopState?.breakMin ?? config.breakMin}
+          scene={desktopState?.scene ?? config.scene}
           externalRemainingSec={
             desktopWidget && desktopState?.mode === "resting"
               ? Math.max(0, desktopState.restTotalSec - desktopState.restElapsedSec)
@@ -871,6 +933,20 @@ export default function App() {
             desktopWidget && desktopState?.mode === "resting"
               ? desktopState.restTotalSec
               : undefined
+          }
+          externalRoutineId={
+            desktopWidget && desktopState?.mode === "resting"
+              ? desktopState.restRoutineId
+              : undefined
+          }
+          paused={Boolean(desktopWidget && desktopState?.mode === "resting" && desktopState.paused)}
+          lowPower={settings.lowPower}
+          audioCue={settings.restAudioCue ?? true}
+          onToggleAudioCue={() =>
+            setSettings((prev) => ({
+              ...prev,
+              restAudioCue: !(prev.restAudioCue ?? true),
+            }))
           }
           onDone={finishRest}
         />
@@ -896,6 +972,7 @@ export default function App() {
             }
           }}
           onOpenSync={() => setSyncOpen(true)}
+          onOpenPostureCalib={() => setPostureOpen(true)}
           onClose={() => setSettingsOpen(false)}
           onExport={exportBackup}
           onReset={resetSettings}
@@ -911,6 +988,14 @@ export default function App() {
             void refreshRemoteTodos();
             void refreshSyncConfig();
           }}
+          onToast={showToast}
+        />
+      )}
+
+      {postureOpen && (
+        <PostureCalibrationModal
+          onClose={() => setPostureOpen(false)}
+          onChanged={() => setPostureRevision((prev) => prev + 1)}
           onToast={showToast}
         />
       )}

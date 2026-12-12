@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { RecapData } from "../types";
 import { formatMinutes, sceneById } from "../lib/data";
+import { resolveOrbitStatus } from "../lib/kpmGame";
 import { Icon } from "./icons";
 import { AreaChart } from "./Sparkline";
 import { FocusScene } from "./FocusScene";
@@ -35,6 +36,15 @@ export function Recap({
     2,
     "0",
   )}`;
+  const orbitSummary =
+    (recap.orbitDistance ?? 0) > 0
+      ? resolveOrbitStatus({
+          distance: recap.orbitDistance ?? 0,
+          kpm: recap.kpm,
+          deleteRate: recap.deleteRate,
+          scene: recap.scene,
+        })
+      : null;
 
   return (
     <div className="recap-stage">
@@ -74,9 +84,22 @@ export function Recap({
               <i>·</i>
               <span>{scene.name}</span>
             </h2>
+            {orbitSummary && (
+              <div className="recap-orbit-chip">
+                <Icon name="sparkles" size={12} />
+                <span>
+                  航行 <b>{orbitSummary.distance.toFixed(1)}</b> 光年 · 抵达{" "}
+                  {orbitSummary.waypoint.name}
+                </span>
+              </div>
+            )}
           </div>
 
-          <div className="recap-metrics">
+          <div
+            className={`recap-metrics ${
+              recap.postureScore > 0 ? "recap-metrics--four" : ""
+            }`}
+          >
             <div>
               <span>有效输入净值</span>
               <b>{recap.netInput.toLocaleString("zh-CN")}</b>
@@ -92,6 +115,13 @@ export function Recap({
               <b>{production ? recap.kpm : recap.postureScore}</b>
               <em>{production ? "键/分" : "%"}</em>
             </div>
+            {production && recap.postureScore > 0 && (
+              <div>
+                <span>坐姿达标</span>
+                <b>{recap.postureScore}</b>
+                <em>%</em>
+              </div>
+            )}
           </div>
 
           <div className="recap-chart">
@@ -169,17 +199,15 @@ export function Recap({
               <>
                 <p className="ai-diagnosis">{recap.diagnosis}</p>
                 <div className="ai-tips">
-                  {!production && (
-                    <div className="ai-tip">
-                      <span className="ai-tip__icon">
-                        <Icon name="posture" size={13} />
-                      </span>
-                      <p>
-                        <b>体态</b>
-                        {recap.postureNote}
-                      </p>
-                    </div>
-                  )}
+                  <div className="ai-tip">
+                    <span className="ai-tip__icon">
+                      <Icon name="posture" size={13} />
+                    </span>
+                    <p>
+                      <b>体态</b>
+                      {recap.postureNote}
+                    </p>
+                  </div>
                   <div className="ai-tip">
                     <span className="ai-tip__icon">
                       <Icon name="arrow-right" size={13} />

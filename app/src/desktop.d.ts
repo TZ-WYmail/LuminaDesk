@@ -49,7 +49,15 @@ declare global {
       cancelFocus?: () => Promise<DesktopState>;
       startRest?: (minutes?: number) => Promise<DesktopState>;
       finishRest?: () => Promise<DesktopState>;
+      shuffleRestRoutine?: () => Promise<DesktopState>;
+      setRestRoutine?: (routineId: string) => Promise<DesktopState>;
       snoozeDrift?: (minutes: number) => Promise<DesktopState>;
+      snoozePosture?: (minutes: number) => Promise<DesktopState>;
+      getPostureStatus?: () => Promise<PostureRuntimeStatus>;
+      downloadPostureModel?: () => Promise<PostureRuntimeStatus>;
+      probePosturePose?: () => Promise<PosturePoseSample>;
+      calibratePostureBaseline?: () => Promise<PostureRuntimeStatus>;
+      clearPostureBaseline?: () => Promise<PostureRuntimeStatus>;
       setTimerExpanded?: (expanded: boolean) => void;
       setGhost?: (active?: boolean) => Promise<boolean>;
       clearLatestFinished?: () => void;
@@ -94,6 +102,40 @@ declare global {
     scene: "writing" | "reading" | "paper";
     countUp: boolean;
     timelapse?: boolean;
+    posture?: boolean;
+  }
+
+  interface PostureBaseline {
+    calibratedAt: number;
+    noseY: number;
+    eyeMidY: number;
+    eyeDist: number;
+    shoulderMidY: number;
+    shoulderWidth: number;
+    shoulderTiltDeg: number;
+    headTiltDeg: number;
+    source: string;
+  }
+
+  interface PostureRuntimeStatus {
+    modelReady: boolean;
+    runtimeReady: boolean;
+    downloading: boolean;
+    modelPath: string;
+    runtimePath?: string | null;
+    hasBaseline: boolean;
+    baseline?: PostureBaseline | null;
+    cameraDevice?: string | null;
+    lastError?: string | null;
+    liveStatus: string;
+  }
+
+  interface PosturePoseSample {
+    ok: boolean;
+    detected: boolean;
+    keypoints: Array<[number, number, number]>; // [y, x, confidence] normalized 0..1
+    issue?: string | null;
+    message?: string | null;
   }
 
   interface TimelapseConfig {
@@ -204,6 +246,7 @@ declare global {
       timelapsePath?: string;
       timelapseFrames?: number;
       timelapseInterval?: number;
+      orbitDistance?: number;
     };
     elapsedSec: number;
     plannedSec: number;
@@ -213,6 +256,9 @@ declare global {
     kpm: number;
     cpm: number;
     curve: number[];
+    postureScore?: number;
+    postureAlerts?: number;
+    orbitDistance?: number;
   }
 
   interface DesktopState {
@@ -242,6 +288,14 @@ declare global {
     curve: number[];
     driftAlert: boolean;
     ghost: boolean;
+    restRoutineId?: string;
+    orbitDistance?: number;
+    postureEnabled?: boolean;
+    postureStatus?: string;
+    postureScore?: number;
+    postureAlert?: boolean;
+    postureReason?: string | null;
+    postureAlertsCount?: number;
     latestFinished: FinishedSessionPayload | null;
   }
 
