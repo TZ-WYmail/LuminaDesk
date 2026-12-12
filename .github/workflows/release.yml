@@ -64,7 +64,7 @@ jobs:
       - name: Install dependencies and verify tests
         run: |
           pnpm --dir app install --frozen-lockfile
-          pnpm --dir app exec tsc --noEmit
+          pnpm --dir app build:prod
           cargo test --locked --manifest-path src-tauri/Cargo.toml
           cargo install tauri-cli --version 2.13.0 --locked
       - name: Build production packages
