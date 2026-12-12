@@ -2,7 +2,7 @@ export type SceneId = "writing" | "reading" | "paper";
 export type AccentId = "auto" | "glacier" | "midnight" | "gold";
 export type ViewState = "dashboard" | "focus" | "recap" | "rest";
 export type TimerDisplayMode = "classic" | "fuzzy" | "liquid";
-export type KpmGameSkin = "orbit" | "terrarium";
+export type KpmGameSkin = "orbit" | "terrarium" | "abyss";
 
 export interface Scene {
   id: SceneId;

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type {
   DayRecord,
   FocusConfig,
+  KpmGameSkin,
   SceneId,
   Session,
   TimerDisplayMode,
@@ -14,6 +15,7 @@ import {
   resolveTimerFlowState,
   TIMER_MODE_LABELS,
 } from "../lib/timerDisplay";
+import { skinUnitLabel } from "../lib/kpmGame";
 import {
   formatClock,
   formatDateCN,
@@ -36,6 +38,7 @@ import { Sparkline } from "./Sparkline";
 import { TodayRhythmChart } from "./TodayRhythmChart";
 import { TodoSchedulePanel } from "./TodoSchedulePanel";
 import { TimelapseModal } from "./TimelapseModal";
+import { CompanionArcade } from "./CompanionArcade";
 
 const SCENE_ICON: Record<SceneId, "code" | "book" | "pen"> = {
   writing: "code",
@@ -60,6 +63,9 @@ export function Dashboard({
   timerDisplayMode = "classic",
   lowPower = true,
   postureRevision = 0,
+  kpmGameEnabled = true,
+  kpmGameSkin = "orbit",
+  onSelectKpmSkin,
   onCycleTimerMode,
   onClearRequestedDayKey,
   onChangeConfig,
@@ -88,6 +94,9 @@ export function Dashboard({
   timerDisplayMode?: TimerDisplayMode;
   lowPower?: boolean;
   postureRevision?: number;
+  kpmGameEnabled?: boolean;
+  kpmGameSkin?: KpmGameSkin;
+  onSelectKpmSkin?: (skin: KpmGameSkin) => void;
   onCycleTimerMode?: () => void;
   onClearRequestedDayKey?: () => void;
   onChangeConfig: (patch: Partial<FocusConfig>) => void;
@@ -105,7 +114,9 @@ export function Dashboard({
   onPreviewRecap: () => void;
   onToast: (message: string) => void;
 }) {
-  const [panelTab, setPanelTab] = useState<"study" | "todo" | "input">("study");
+  const [panelTab, setPanelTab] = useState<
+    "study" | "todo" | "companion" | "input"
+  >("study");
   const [selectedDay, setSelectedDay] = useState<DayRecord | null>(null);
   const [timelapseSession, setTimelapseSession] = useState<Session | null>(null);
   const [tlInterval, setTlInterval] = useState<number>(30);
@@ -425,13 +436,17 @@ export function Dashboard({
                     ? "专注日历"
                     : panelTab === "todo"
                       ? "待办与时间轴日程"
-                      : "输入热力"}
+                      : panelTab === "companion"
+                        ? "心流游伴 · 世界图鉴"
+                        : "输入热力"}
                   <span className="panel-head__meta">
                     {panelTab === "study"
                       ? "近 32 周 · 点击任意格子回顾当日数据"
                       : panelTab === "todo"
                         ? "划拉时间轴自动新建日程"
-                        : "键盘与节律"}
+                        : panelTab === "companion"
+                          ? "随敲击频率进化 · 支持星穹 / 苔藓 / 深海三套世界"
+                          : "键盘与节律"}
                   </span>
                 </h2>
                 <p>
@@ -441,7 +456,9 @@ export function Dashboard({
                       : "点击任意日期格可回顾当日专注轨迹、频率曲线与待办完成情况"
                     : panelTab === "todo"
                       ? "左侧管理今日待办，右侧在时间轴按住上下划拉即可框选时段排程"
-                      : "键位频次仅计数，不记录任何字符"}
+                      : panelTab === "companion"
+                        ? "点击画布驿站或下方数字节点可查看 6 阶进化图鉴，闲暇时也能直接试打测试"
+                        : "键位频次仅计数，不记录任何字符"}
                 </p>
               </div>
               <div className="seg-tabs" role="tablist" aria-label="日历与待办模块切换">
@@ -466,6 +483,17 @@ export function Dashboard({
                     <em className="seg-tabs__badge">{openTodoCount}</em>
                   )}
                 </button>
+                {kpmGameEnabled && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={panelTab === "companion"}
+                    className={panelTab === "companion" ? "is-active" : ""}
+                    onClick={() => setPanelTab("companion")}
+                  >
+                    心流游伴
+                  </button>
+                )}
                 {!production && (
                   <button
                     type="button"
@@ -511,6 +539,15 @@ export function Dashboard({
                     })`,
                   );
                 }}
+              />
+            ) : panelTab === "companion" ? (
+              <CompanionArcade
+                days={days}
+                liveState={desktopState}
+                scene={activeSceneId}
+                skin={kpmGameSkin}
+                lowPower={lowPower}
+                onSelectSkin={(skin) => onSelectKpmSkin?.(skin)}
               />
             ) : (
               <KeyboardHeatmap days={days} />
@@ -588,6 +625,15 @@ export function Dashboard({
                   <span>本轮净输入</span>
                   <b>{(desktopState?.netInput ?? 0).toLocaleString("zh-CN")} 字</b>
                 </div>
+                {kpmGameEnabled && (
+                  <div>
+                    <span>伴学航程</span>
+                    <b>
+                      {(desktopState?.orbitDistance ?? 0).toFixed(1)}{" "}
+                      {skinUnitLabel(kpmGameSkin)}
+                    </b>
+                  </div>
+                )}
                 <div>
                   <span>延时摄影</span>
                   <b>

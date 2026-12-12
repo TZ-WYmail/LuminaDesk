@@ -363,8 +363,8 @@ export function SettingsPanel({
             {(settings.kpmGameEnabled ?? true) && (
               <div className="settings-toggle-row">
                 <div>
-                  <b>伴学画布皮肤</b>
-                  <span>在置底数据卡和专注浮层切换风格</span>
+                  <b>伴学画布世界</b>
+                  <span>在主页图鉴、置底数据卡和专注浮层切换体验</span>
                 </div>
                 <div className="seg-tabs">
                   <button
@@ -386,6 +386,15 @@ export function SettingsPanel({
                     onClick={() => onChange({ kpmGameSkin: "terrarium" })}
                   >
                     桌隅苔藓
+                  </button>
+                  <button
+                    type="button"
+                    className={
+                      settings.kpmGameSkin === "abyss" ? "is-active" : ""
+                    }
+                    onClick={() => onChange({ kpmGameSkin: "abyss" })}
+                  >
+                    深海微潜
                   </button>
                 </div>
               </div>

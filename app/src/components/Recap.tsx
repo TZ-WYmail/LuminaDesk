@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { RecapData } from "../types";
+import type { KpmGameSkin, RecapData } from "../types";
 import { formatMinutes, sceneById } from "../lib/data";
 import { resolveOrbitStatus } from "../lib/kpmGame";
 import { Icon } from "./icons";
@@ -11,6 +11,7 @@ export function Recap({
   recap,
   production,
   breakMin,
+  kpmGameSkin = "orbit",
   onRest,
   onClose,
   onToast,
@@ -18,6 +19,7 @@ export function Recap({
   recap: RecapData;
   production: boolean;
   breakMin: number;
+  kpmGameSkin?: KpmGameSkin;
   onRest: () => void;
   onClose: () => void;
   onToast: (message: string) => void;
@@ -43,6 +45,7 @@ export function Recap({
           kpm: recap.kpm,
           deleteRate: recap.deleteRate,
           scene: recap.scene,
+          skin: kpmGameSkin,
         })
       : null;
 
@@ -88,7 +91,8 @@ export function Recap({
               <div className="recap-orbit-chip">
                 <Icon name="sparkles" size={12} />
                 <span>
-                  航行 <b>{orbitSummary.distance.toFixed(1)}</b> 光年 · 抵达{" "}
+                  Lv.{orbitSummary.level} {orbitSummary.craftName} · 推进{" "}
+                  <b>{orbitSummary.distance.toFixed(1)}</b> {orbitSummary.unitLabel} · 抵达{" "}
                   {orbitSummary.waypoint.name}
                 </span>
               </div>

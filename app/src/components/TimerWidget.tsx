@@ -350,7 +350,7 @@ export function TimerWidget() {
           isResting ? "is-resting" : ""
         } ${state.paused ? "is-paused" : ""} ${state.ghost ? "is-ghost" : ""} ${
           dragging ? "is-dragging" : ""
-        }`}
+        } ${settings.lowPower ? "is-low-power" : ""}`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}

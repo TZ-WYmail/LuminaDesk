@@ -319,6 +319,8 @@ declare global {
     ghost: boolean;
     restRoutineId?: string;
     orbitDistance?: number;
+    orbitVelocity?: number;
+    orbitResonanceSec?: number;
     postureEnabled?: boolean;
     postureStatus?: string;
     postureScore?: number;

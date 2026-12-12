@@ -26,6 +26,7 @@ import {
   weekTotals,
 } from "../lib/data";
 import { BrandMark, Icon } from "./icons";
+import { cycleKpmGameSkin, computeCareerOrbitStats } from "../lib/kpmGame";
 import { OrbitCompanion } from "./OrbitCompanion";
 import { TodayRhythmChart } from "./TodayRhythmChart";
 
@@ -132,7 +133,20 @@ export function DesktopWidget() {
 
     const unsubState = api.onFocusState?.((next) => {
       if (!alive) return;
-      setState(next);
+      setState((prev) => {
+        if (
+          prev &&
+          prev.mode !== "focusing" &&
+          next.mode !== "focusing" &&
+          prev.mode === next.mode &&
+          prev.ghost === next.ghost &&
+          (prev.latestFinished?.session.id ?? null) ===
+            (next.latestFinished?.session.id ?? null)
+        ) {
+          return prev;
+        }
+        return next;
+      });
     });
     const unsubSessions = api.onSessionsUpdated?.(() => {
       if (alive) void loadSessions();
@@ -254,7 +268,7 @@ export function DesktopWidget() {
   return (
     <div className="dw-root">
       <div
-        className="dw-card"
+        className={`dw-card ${settings.lowPower ? "is-low-power" : ""}`}
         role="button"
         tabIndex={0}
         aria-label="点击打开完整澄镜专注界面"
@@ -375,18 +389,23 @@ export function DesktopWidget() {
             {(settings.kpmGameEnabled ?? true) && (
               <OrbitCompanion
                 distance={state.orbitDistance ?? 0}
+                careerDistance={
+                  computeCareerOrbitStats(sessions, state.orbitDistance ?? 0)
+                    .totalDistance
+                }
                 kpm={state.kpm}
                 deleteRate={state.deleteRate}
                 scene={state.scene}
                 paused={state.paused}
                 lowPower={settings.lowPower}
                 skin={settings.kpmGameSkin ?? "orbit"}
+                velocity={state.orbitVelocity}
+                resonanceSec={state.orbitResonanceSec}
                 compact
                 onToggleSkin={() => {
-                  const nextSkin =
-                    (settings.kpmGameSkin ?? "orbit") === "orbit"
-                      ? "terrarium"
-                      : "orbit";
+                  const nextSkin = cycleKpmGameSkin(
+                    settings.kpmGameSkin ?? "orbit",
+                  );
                   const nextSettings: Settings = {
                     ...readStoredSettings(),
                     ...settings,

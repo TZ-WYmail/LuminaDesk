@@ -149,6 +149,8 @@ struct DesktopState {
     ghost: bool,
     rest_routine_id: String,
     orbit_distance: f64,
+    orbit_velocity: f64,
+    orbit_resonance_sec: u64,
     posture_enabled: bool,
     posture_status: String,
     posture_score: u64,
@@ -222,6 +224,7 @@ struct SessionRuntime {
     rest_routine_id: String,
     rest_recent: Vec<String>,
     orbit_distance: f64,
+    orbit_velocity: f64,
     orbit_resonance_ticks: u64,
     latest_finished: Option<FinishedSessionPayload>,
 }
@@ -245,6 +248,7 @@ impl Default for SessionRuntime {
             rest_routine_id: "eye_care".into(),
             rest_recent: Vec::new(),
             orbit_distance: 0.0,
+            orbit_velocity: 0.0,
             orbit_resonance_ticks: 0,
             latest_finished: None,
         }
@@ -671,6 +675,12 @@ fn build_desktop_state(state: &AppState) -> DesktopState {
         ghost: runtime.ghost,
         rest_routine_id: runtime.rest_routine_id.clone(),
         orbit_distance: (runtime.orbit_distance * 10.0).round() / 10.0,
+        orbit_velocity: if paused {
+            0.0
+        } else {
+            (runtime.orbit_velocity * 100.0).round() / 100.0
+        },
+        orbit_resonance_sec: runtime.orbit_resonance_ticks / 2,
         posture_enabled: runtime.config.posture,
         posture_status: posture_snap.status,
         posture_score: posture_snap.score,
@@ -884,6 +894,7 @@ fn complete_focus_internal(app: &tauri::AppHandle, state: &AppState) -> Option<F
         runtime.drift_snoozed_until = None;
         runtime.timer_expanded = false;
         runtime.orbit_distance = 0.0;
+        runtime.orbit_velocity = 0.0;
         runtime.orbit_resonance_ticks = 0;
         (runtime.config.clone(), dist)
     };
@@ -995,10 +1006,51 @@ fn complete_focus_internal(app: &tauri::AppHandle, state: &AppState) -> Option<F
     Some(payload)
 }
 
+/// Computes one 500ms tick increment of orbital distance (`ly`) and updates resonance streak ticks.
+fn compute_orbit_step(
+    kpm: u64,
+    typing_keys: u64,
+    delete_count: u64,
+    scene: &str,
+    paused: bool,
+    resonance_ticks: &mut u64,
+) -> f64 {
+    if paused {
+        return 0.0;
+    }
+    if scene != "writing" {
+        *resonance_ticks = 0;
+        return 0.024;
+    }
+    let effective_kpm = kpm.min(240) as f64;
+    let char_est = (typing_keys as f64 / 2.5).max(1.0);
+    let del_ratio = delete_count as f64 / (char_est + delete_count as f64);
+    let del_damp = if del_ratio > 0.35 { 0.65 } else { 1.0 };
+    if (95..=230).contains(&kpm) {
+        *resonance_ticks = resonance_ticks.saturating_add(1);
+    } else {
+        *resonance_ticks = 0;
+    }
+    let res_mul = if *resonance_ticks >= 20 { 1.15 } else { 1.0 };
+    (0.008 + (effective_kpm / 120.0) * 0.025 * del_damp) * res_mul
+}
+
+/// Returns true when the resting ticker needs to broadcast a fresh state snapshot.
+fn should_emit_rest_tick(
+    last_sec: Option<u64>,
+    last_paused: Option<bool>,
+    cur_sec: u64,
+    cur_paused: bool,
+) -> bool {
+    last_sec != Some(cur_sec) || last_paused != Some(cur_paused)
+}
+
 fn start_ticker(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut ticks = 0u64;
         let mut wallpaper_ticks = 0u64;
+        let mut last_rest_sec: Option<u64> = None;
+        let mut last_rest_paused: Option<bool> = None;
         loop {
             std::thread::sleep(Duration::from_millis(500));
             let Some(state) = app.try_state::<AppState>() else {
@@ -1025,8 +1077,12 @@ fn start_ticker(app: tauri::AppHandle) {
             match mode {
                 SessionMode::Idle => {
                     ticks = 0;
+                    last_rest_sec = None;
+                    last_rest_paused = None;
                 }
                 SessionMode::Focusing => {
+                    last_rest_sec = None;
+                    last_rest_paused = None;
                     let (snapshot, drift_now) = {
                         let mut telemetry = state.telemetry.lock().unwrap();
                         telemetry.record_sample();
@@ -1036,33 +1092,17 @@ fn start_ticker(app: tauri::AppHandle) {
 
                     let should_finish = {
                         let mut runtime = state.runtime.lock().unwrap();
-                        if !snapshot.paused {
-                            if runtime.config.scene == "writing" {
-                                let effective_kpm = snapshot.kpm.min(240) as f64;
-                                let char_est = (snapshot.typing_keys as f64 / 2.5).max(1.0);
-                                let del_ratio =
-                                    snapshot.delete_count as f64 / (char_est + snapshot.delete_count as f64);
-                                let del_damp = if del_ratio > 0.35 { 0.65 } else { 1.0 };
-                                let in_resonance = (95..=230).contains(&snapshot.kpm);
-                                if in_resonance {
-                                    runtime.orbit_resonance_ticks =
-                                        runtime.orbit_resonance_ticks.saturating_add(1);
-                                } else {
-                                    runtime.orbit_resonance_ticks = 0;
-                                }
-                                let res_mul = if runtime.orbit_resonance_ticks >= 20 {
-                                    1.15
-                                } else {
-                                    1.0
-                                };
-                                let step =
-                                    (0.008 + (effective_kpm / 120.0) * 0.025 * del_damp) * res_mul;
-                                runtime.orbit_distance += step;
-                            } else {
-                                runtime.orbit_resonance_ticks = 0;
-                                runtime.orbit_distance += 0.024;
-                            }
-                        }
+                        let scene_snapshot = runtime.config.scene.clone();
+                        let step = compute_orbit_step(
+                            snapshot.kpm,
+                            snapshot.typing_keys,
+                            snapshot.delete_count,
+                            &scene_snapshot,
+                            snapshot.paused,
+                            &mut runtime.orbit_resonance_ticks,
+                        );
+                        runtime.orbit_distance += step;
+                        runtime.orbit_velocity = step * 120.0;
                         if runtime.config.scene == "writing" && !snapshot.paused {
                             let snoozed = runtime
                                 .drift_snoozed_until
@@ -1090,11 +1130,15 @@ fn start_ticker(app: tauri::AppHandle) {
                     }
                 }
                 SessionMode::Resting => {
-                    let rest_done = {
+                    let (rest_elapsed, rest_total, rest_paused) = {
                         let runtime = state.runtime.lock().unwrap();
-                        runtime.rest_elapsed_sec() >= runtime.rest_total_sec
+                        (
+                            runtime.rest_elapsed_sec(),
+                            runtime.rest_total_sec,
+                            runtime.rest_paused,
+                        )
                     };
-                    if rest_done {
+                    if rest_elapsed >= rest_total {
                         {
                             let mut runtime = state.runtime.lock().unwrap();
                             runtime.mode = SessionMode::Idle;
@@ -1103,9 +1147,20 @@ fn start_ticker(app: tauri::AppHandle) {
                             runtime.rest_paused_at = None;
                             runtime.rest_paused_total = Duration::ZERO;
                         }
+                        last_rest_sec = None;
+                        last_rest_paused = None;
                         let _ = app.emit("rest:finished", ());
+                        emit_desktop_state(&app, &state);
+                    } else if should_emit_rest_tick(
+                        last_rest_sec,
+                        last_rest_paused,
+                        rest_elapsed,
+                        rest_paused,
+                    ) {
+                        last_rest_sec = Some(rest_elapsed);
+                        last_rest_paused = Some(rest_paused);
+                        emit_desktop_state(&app, &state);
                     }
-                    emit_desktop_state(&app, &state);
                 }
             }
         }
@@ -1371,6 +1426,7 @@ fn start_focus(
         runtime.latest_finished = None;
         runtime.timer_expanded = false;
         runtime.orbit_distance = 0.0;
+        runtime.orbit_velocity = 0.0;
         runtime.orbit_resonance_ticks = 0;
         (runtime.config.clone(), runtime.low_power)
     };
@@ -1458,6 +1514,7 @@ fn cancel_focus(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
         runtime.drift_snoozed_until = None;
         runtime.timer_expanded = false;
         runtime.orbit_distance = 0.0;
+        runtime.orbit_velocity = 0.0;
         runtime.orbit_resonance_ticks = 0;
     }
     sync_timer_height(&app, &state);
@@ -1652,6 +1709,7 @@ fn start_telemetry(
         runtime.drift_alert = false;
         runtime.drift_snoozed_until = None;
         runtime.orbit_distance = 0.0;
+        runtime.orbit_velocity = 0.0;
         runtime.orbit_resonance_ticks = 0;
         (runtime.low_power, runtime.config.posture)
     };
@@ -2349,4 +2407,34 @@ fn main() {
         ])
         .run(context)
         .expect("error while running LuminaDesk");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_orbit_step, should_emit_rest_tick};
+
+    #[test]
+    fn rest_ticker_throttles_duplicate_subsecond_and_paused_ticks() {
+        assert!(should_emit_rest_tick(None, None, 0, false));
+        assert!(!should_emit_rest_tick(Some(0), Some(false), 0, false));
+        assert!(should_emit_rest_tick(Some(0), Some(false), 1, false));
+        assert!(should_emit_rest_tick(Some(1), Some(false), 1, true));
+        assert!(!should_emit_rest_tick(Some(1), Some(true), 1, true));
+        assert!(should_emit_rest_tick(Some(1), Some(true), 1, false));
+    }
+
+    #[test]
+    fn orbit_step_computes_resonance_and_pause_deterministically() {
+        let mut ticks = 0;
+        assert_eq!(compute_orbit_step(150, 250, 0, "writing", true, &mut ticks), 0.0);
+        let passive = compute_orbit_step(0, 0, 0, "reading", false, &mut ticks);
+        assert!((passive - 0.024).abs() < 1e-9);
+        assert_eq!(ticks, 0);
+        let before = compute_orbit_step(120, 300, 0, "writing", false, &mut ticks);
+        assert_eq!(ticks, 1);
+        ticks = 19;
+        let boosted = compute_orbit_step(120, 300, 0, "writing", false, &mut ticks);
+        assert_eq!(ticks, 20);
+        assert!((boosted / before - 1.15).abs() < 1e-6);
+    }
 }

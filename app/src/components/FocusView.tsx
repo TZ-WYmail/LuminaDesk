@@ -716,7 +716,8 @@ export function FocusView({
           <div className="capsule-label">
             <span>
               <i className="rec-dot" />
-              {scene.name} · 本地记录中
+              {scene.name}
+              {kpmGameEnabled ? ` · ${orbitDistance.toFixed(1)}` : " · 本地记录中"}
             </span>
             <span>
               {ghost ? `穿透中 · ${ghostShortcut} 关闭` : paused ? "已暂停" : "拖动可贴边"}
@@ -875,6 +876,8 @@ export function FocusView({
                 paused={paused}
                 lowPower={lowPower}
                 skin={kpmGameSkin}
+                velocity={externalState?.orbitVelocity}
+                resonanceSec={externalState?.orbitResonanceSec}
                 compact
                 onToggleSkin={onToggleOrbitSkin}
               />

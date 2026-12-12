@@ -39,6 +39,7 @@ import {
   cycleTimerDisplayMode,
   normalizeTimerDisplayMode,
 } from "./lib/timerDisplay";
+import { cycleKpmGameSkin } from "./lib/kpmGame";
 import { Icon } from "./components/icons";
 
 const CONFIG_KEY = "luminadesk.config";
@@ -804,13 +805,17 @@ export default function App() {
           onOpenQa={() => setQaOpen(true)}
         />
       )}
-      <div className="wallpaper" aria-hidden="true">
-        <span className="wallpaper__glow wallpaper__glow--one" />
-        <span className="wallpaper__glow wallpaper__glow--two" />
-        <span className="wallpaper__glow wallpaper__glow--three" />
-        <span className="wallpaper__horizon" />
-      </div>
-      <div className="wallpaper-grain" aria-hidden="true" />
+      {!(desktopShell && (view === "dashboard" || view === "rest")) && (
+        <>
+          <div className="wallpaper" aria-hidden="true">
+            <span className="wallpaper__glow wallpaper__glow--one" />
+            <span className="wallpaper__glow wallpaper__glow--two" />
+            <span className="wallpaper__glow wallpaper__glow--three" />
+            <span className="wallpaper__horizon" />
+          </div>
+          <div className="wallpaper-grain" aria-hidden="true" />
+        </>
+      )}
 
       {view === "dashboard" && (
         <main className="stage stage--dashboard">
@@ -826,6 +831,11 @@ export default function App() {
             timerDisplayMode={normalizeTimerDisplayMode(settings.timerDisplayMode)}
             lowPower={settings.lowPower}
             postureRevision={postureRevision}
+            kpmGameEnabled={settings.kpmGameEnabled ?? true}
+            kpmGameSkin={settings.kpmGameSkin ?? "orbit"}
+            onSelectKpmSkin={(kpmGameSkin) =>
+              setSettings((prev) => ({ ...prev, kpmGameSkin }))
+            }
             onCycleTimerMode={cycleTimerMode}
             onClearRequestedDayKey={() => setRequestedDayKey(null)}
             onChangeConfig={changeConfig}
@@ -889,10 +899,7 @@ export default function App() {
             onToggleOrbitSkin={() =>
               setSettings((prev) => ({
                 ...prev,
-                kpmGameSkin:
-                  (prev.kpmGameSkin ?? "orbit") === "orbit"
-                    ? "terrarium"
-                    : "orbit",
+                kpmGameSkin: cycleKpmGameSkin(prev.kpmGameSkin ?? "orbit"),
               }))
             }
             externalState={desktopWidget ? desktopState : null}
@@ -914,6 +921,7 @@ export default function App() {
           recap={recap}
           production={productionMode}
           breakMin={config.breakMin}
+          kpmGameSkin={settings.kpmGameSkin ?? "orbit"}
           onRest={startRest}
           onClose={closeRecap}
           onToast={showToast}
@@ -1026,10 +1034,10 @@ export default function App() {
   return (
     <div
       className={`app app--${view} ${still ? "is-still" : ""} ${
-        desktopShell ? "is-desktop" : ""
-      } ${desktopWidget ? "is-desktop-widget-host" : ""} ${
-        isCompact ? "is-compact" : ""
-      }`}
+        settings.lowPower ? "is-low-power" : ""
+      } ${desktopShell ? "is-desktop" : ""} ${
+        desktopWidget ? "is-desktop-widget-host" : ""
+      } ${isCompact ? "is-compact" : ""}`}
     >
       {desktopShell ? <div className="desktop-frame">{content}</div> : content}
     </div>
