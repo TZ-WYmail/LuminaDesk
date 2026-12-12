@@ -1,0 +1,21 @@
+{
+  "productName": "LuminaDesk Staging",
+  "identifier": "com.luminadesk.desktop.staging",
+  "build": {
+    "beforeBuildCommand": "pnpm --dir app build:staging",
+    "frontendDist": "../app/dist-staging"
+  },
+  "bundle": {
+    "targets": [
+      "appimage"
+    ],
+    "shortDescription": "LuminaDesk staging build",
+    "longDescription": "LuminaDesk staging build for QA only.",
+    "linux": {
+      "deb": {
+        "desktopTemplate": null
+      }
+    }
+  },
+  "mainBinaryName": "luminadesk-staging"
+}

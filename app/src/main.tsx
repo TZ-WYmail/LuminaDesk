@@ -4,9 +4,12 @@ import App from "./App";
 import { TimerWidget } from "./components/TimerWidget";
 import { DesktopWidget } from "./components/DesktopWidget";
 import { installTauriBridge } from "./lib/tauriBridge";
+import { withBuildLabel } from "./lib/buildInfo";
 import "./styles.css";
 
 installTauriBridge();
+
+document.title = withBuildLabel(document.title);
 
 const viewParam = new URLSearchParams(window.location.search).get("view");
 const isTimerWindow = viewParam === "timer";

@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { appVersion } from "../lib/buildInfo";
+import { useEffect, useState } from "react";
 import type { AccentId, Settings } from "../types";
 import { ACCENTS } from "../lib/data";
 import { Icon } from "./icons";
@@ -8,8 +9,12 @@ export function SettingsPanel({
   settings,
   adaptiveTheme,
   production,
+  initialUpdateInfo = null,
+  onUpdateInfoChange,
   onChange,
   onRefreshTheme,
+  onOpenSync,
+  onOpenPostureCalib,
   onClose,
   onExport,
   onReset,
@@ -18,13 +23,110 @@ export function SettingsPanel({
   settings: Settings;
   adaptiveTheme?: AdaptiveTheme | null;
   production: boolean;
+  initialUpdateInfo?: AppUpdateInfo | null;
+  onUpdateInfoChange?: (info: AppUpdateInfo | null) => void;
   onChange: (patch: Partial<Settings>) => void;
   onRefreshTheme?: () => void;
+  onOpenSync?: () => void;
+  onOpenPostureCalib?: () => void;
   onClose: () => void;
   onExport: () => void;
   onReset: () => void;
   onToast: (message: string) => void;
 }) {
+  const [tlConfig, setTlConfig] = useState<TimelapseConfig>({
+    enabled: settings.timelapse,
+    intervalSec: 30,
+    blacklist: ["1Password", "Bitwarden", "KeePass", "密码", "银行"],
+    maxStorageMb: 2048,
+  });
+  const [tlStatus, setTlStatus] = useState<TimelapseStatus | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(
+    initialUpdateInfo,
+  );
+  const [updateBusy, setUpdateBusy] = useState<"check" | "install" | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialUpdateInfo) setUpdateInfo(initialUpdateInfo);
+  }, [initialUpdateInfo]);
+
+  useEffect(() => {
+    const api = window.luminaDesktop;
+    if (!api?.getTimelapseConfig) return;
+    let alive = true;
+    api
+      .getTimelapseConfig()
+      .then((cfg) => {
+        if (alive && cfg) setTlConfig(cfg);
+      })
+      .catch(() => undefined);
+    api
+      .getTimelapseStatus?.()
+      .then((st) => {
+        if (alive && st) setTlStatus(st);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const updateTimelapse = (patch: Partial<TimelapseConfig>) => {
+    const next = { ...tlConfig, ...patch };
+    setTlConfig(next);
+    if (patch.enabled !== undefined) {
+      onChange({ timelapse: patch.enabled });
+    }
+    void window.luminaDesktop?.setTimelapseConfig?.(next);
+  };
+
+  const handleCheckUpdate = async () => {
+    const api = window.luminaDesktop;
+    if (!api?.checkAppUpdate) return;
+    setUpdateBusy("check");
+    setUpdateError(null);
+    try {
+      const info = await api.checkAppUpdate();
+      setUpdateInfo(info);
+      onUpdateInfoChange?.(info);
+      window.localStorage.setItem(
+        "luminadesk.lastUpdateCheckAt",
+        String(Date.now()),
+      );
+      onToast(info.statusMessage);
+    } catch (err) {
+      setUpdateError(String(err));
+    } finally {
+      setUpdateBusy(null);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    const api = window.luminaDesktop;
+    if (
+      !api?.installAppUpdate ||
+      !updateInfo?.assetName ||
+      !updateInfo?.assetUrl ||
+      !updateInfo?.sha256Url
+    ) {
+      return;
+    }
+    setUpdateBusy("install");
+    setUpdateError(null);
+    try {
+      const res = await api.installAppUpdate({
+        assetName: updateInfo.assetName,
+        assetUrl: updateInfo.assetUrl,
+        sha256Url: updateInfo.sha256Url,
+      });
+      onToast(res.message);
+    } catch (err) {
+      setUpdateError(String(err));
+    } finally {
+      setUpdateBusy(null);
+    }
+  };
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -231,6 +333,196 @@ export function SettingsPanel({
 
           <section className="settings-section">
             <div className="settings-section__title">
+              <span>计时玩法与休息伴学</span>
+              <small>V1.6</small>
+            </div>
+            <div className="settings-toggle-row">
+              <div>
+                <b>计时表盘视觉</b>
+                <span>点击计时数字也能快速轮换</span>
+              </div>
+              <div className="seg-tabs">
+                {(
+                  [
+                    ["classic", "读秒"],
+                    ["fuzzy", "模糊"],
+                    ["liquid", "液面"],
+                  ] as const
+                ).map(([modeId, label]) => (
+                  <button
+                    key={modeId}
+                    type="button"
+                    className={
+                      (settings.timerDisplayMode ?? "classic") === modeId
+                        ? "is-active"
+                        : ""
+                    }
+                    onClick={() => onChange({ timerDisplayMode: modeId })}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="settings-toggle-row">
+              <div>
+                <b>心流航线伴学游戏</b>
+                <span>由输入节律驱动，思考停顿不扣分</span>
+              </div>
+              <Toggle
+                checked={settings.kpmGameEnabled ?? true}
+                onChange={(kpmGameEnabled) => onChange({ kpmGameEnabled })}
+                label="心流航线伴学游戏"
+              />
+            </div>
+            {(settings.kpmGameEnabled ?? true) && (
+              <div className="settings-toggle-row">
+                <div>
+                  <b>伴学画布世界</b>
+                  <span>在主页图鉴、置底数据卡和专注浮层切换体验</span>
+                </div>
+                <div className="seg-tabs">
+                  <button
+                    type="button"
+                    className={
+                      (settings.kpmGameSkin ?? "orbit") === "orbit"
+                        ? "is-active"
+                        : ""
+                    }
+                    onClick={() => onChange({ kpmGameSkin: "orbit" })}
+                  >
+                    星穹航线
+                  </button>
+                  <button
+                    type="button"
+                    className={
+                      settings.kpmGameSkin === "terrarium" ? "is-active" : ""
+                    }
+                    onClick={() => onChange({ kpmGameSkin: "terrarium" })}
+                  >
+                    桌隅苔藓
+                  </button>
+                  <button
+                    type="button"
+                    className={
+                      settings.kpmGameSkin === "abyss" ? "is-active" : ""
+                    }
+                    onClick={() => onChange({ kpmGameSkin: "abyss" })}
+                  >
+                    深海微潜
+                  </button>
+                </div>
+              </div>
+            )}
+            <div className="settings-toggle-row">
+              <div>
+                <b>休息换步轻提示音</b>
+                <span>做眼操或闭眼呼吸时温柔提示下一节</span>
+              </div>
+              <Toggle
+                checked={settings.restAudioCue ?? true}
+                onChange={(restAudioCue) => onChange({ restAudioCue })}
+                label="休息换步轻提示音"
+              />
+            </div>
+            <div className="settings-toggle-row">
+              <div>
+                <b>坐姿估计与模型校准</b>
+                <span>纯 Rust + ONNX Runtime 端侧推理 · 帧不落盘</span>
+              </div>
+              {onOpenPostureCalib ? (
+                <button
+                  type="button"
+                  className="ghost-btn settings-inline-btn"
+                  onClick={() => {
+                    onClose();
+                    onOpenPostureCalib();
+                  }}
+                >
+                  <Icon name="posture" size={13} />
+                  坐姿校准
+                </button>
+              ) : (
+                <Toggle
+                  checked={settings.posture}
+                  onChange={(posture) => onChange({ posture })}
+                  label="实时坐姿守护"
+                />
+              )}
+            </div>
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-section__title">
+              <span>延时摄影与云端同步</span>
+              <small>V1.5</small>
+            </div>
+            <div className="settings-toggle-row">
+              <div>
+                <b>专注桌面延时摄影</b>
+                <span>
+                  定时捕捉桌面并本地合成 24fps MP4 ·{" "}
+                  {tlStatus
+                    ? `已存 ${tlStatus.clipCount} 段 (${(
+                        tlStatus.storageBytes /
+                        (1024 * 1024)
+                      ).toFixed(1)} MB)`
+                    : "成片后自动删帧"}
+                </span>
+              </div>
+              <Toggle
+                checked={tlConfig.enabled}
+                onChange={(enabled) => updateTimelapse({ enabled })}
+                label="专注桌面延时摄影"
+              />
+            </div>
+            <div className="settings-toggle-row">
+              <div>
+                <b>捕捉采样间隔</b>
+                <span>间隔越短画面越连贯，推荐 30 秒 / 帧</span>
+              </div>
+              <div className="seg-tabs">
+                {[15, 30, 60].map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    className={tlConfig.intervalSec === sec ? "is-active" : ""}
+                    onClick={() => updateTimelapse({ intervalSec: sec })}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="settings-actions">
+              {onOpenSync && (
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => {
+                    onClose();
+                    onOpenSync();
+                  }}
+                >
+                  <Icon name="cloud" size={14} />
+                  配置 Dropbox 同步（不含视频）
+                </button>
+              )}
+              {window.luminaDesktop?.openTimelapseFolder && (
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => void window.luminaDesktop?.openTimelapseFolder?.()}
+                >
+                  <Icon name="folder" size={14} />
+                  延时视频目录
+                </button>
+              )}
+            </div>
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-section__title">
               <span>隐私与数据</span>
               <span className="settings-badge">
                 <Icon name="shield" size={11} />
@@ -285,13 +577,100 @@ export function SettingsPanel({
             <div>
               <BrandLine />
               <span>
-                {production ? "LuminaDesk 1.1 · MVP" : "LuminaDesk 0.1 · 桌面评审版"}
+                LuminaDesk {appVersion} · {production ? "MVP" : "桌面评审版"}
+                {updateInfo?.installKind ? ` · ${updateInfo.installKind}` : ""}
               </span>
             </div>
             <button type="button" className="text-btn" onClick={onReset}>
               恢复默认外观
             </button>
           </section>
+
+          {window.luminaDesktop?.checkAppUpdate && (
+            <section className="settings-section update-box">
+              <div className="settings-section__title">
+                <span>自动检查与升级</span>
+                <small>SHA256SUMS + pkexec</small>
+              </div>
+              <div className="settings-toggle-row">
+                <div>
+                  <b>启动时自动检查更新</b>
+                  <span>后台静默核对 GitHub Releases（每 6 小时最多一次）</span>
+                </div>
+                <Toggle
+                  checked={settings.autoCheckUpdates ?? true}
+                  onChange={(autoCheckUpdates) => onChange({ autoCheckUpdates })}
+                  label="启动时自动检查更新"
+                />
+              </div>
+              <p className="update-box__msg">
+                {updateInfo?.statusMessage ??
+                  `当前版本 v${appVersion} · 将从 GitHub Releases 核对最新版 .deb 与 SHA256SUMS。`}
+              </p>
+              {updateInfo && (
+                <div className="update-meta-row">
+                  <span>
+                    运行模式：
+                    {updateInfo.installKind === "deb"
+                      ? ".deb 系统安装"
+                      : updateInfo.installKind === "appimage"
+                        ? "AppImage 便携版"
+                        : "开发构建"}
+                  </span>
+                  {updateInfo.assetSize ? (
+                    <span>
+                      {(updateInfo.assetSize / (1024 * 1024)).toFixed(1)} MB
+                    </span>
+                  ) : null}
+                </div>
+              )}
+              {updateInfo?.hasUpdate && updateInfo.releaseNotes && (
+                <pre className="update-notes">{updateInfo.releaseNotes.trim()}</pre>
+              )}
+              {updateError && <p className="update-box__err">{updateError}</p>}
+              <div className="settings-actions">
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  disabled={updateBusy !== null}
+                  onClick={() => void handleCheckUpdate()}
+                >
+                  <Icon name="refresh" size={14} />
+                  {updateBusy === "check" ? "正在检查…" : "检查更新"}
+                </button>
+                {updateInfo?.hasUpdate &&
+                  updateInfo.assetName &&
+                  updateInfo.assetUrl &&
+                  updateInfo.sha256Url && (
+                    <button
+                      type="button"
+                      className="ghost-btn update-install-btn"
+                      disabled={updateBusy !== null}
+                      onClick={() => void handleInstallUpdate()}
+                    >
+                      <Icon name="download" size={14} />
+                      {updateBusy === "install"
+                        ? "下载校验并升级中…"
+                        : `升级至 v${updateInfo.latestVersion}`}
+                    </button>
+                  )}
+                {updateInfo?.htmlUrl && (
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() =>
+                      void window.luminaDesktop?.openExternalUrl?.(
+                        updateInfo.htmlUrl!,
+                      )
+                    }
+                  >
+                    <Icon name="link" size={14} />
+                    发行页
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
         </div>
       </aside>
     </div>

@@ -1,13 +1,20 @@
+import { appLabel, appVersion } from "../lib/buildInfo";
 import { useState, type PointerEvent as ReactPointerEvent } from "react";
 import { BrandMark, Icon } from "./icons";
 
 export function DesktopTitleBar({
   production,
   qaOpen,
+  isFocusing,
+  currentView,
+  onToggleFocusDashboard,
   onOpenQa,
 }: {
   production: boolean;
   qaOpen: boolean;
+  isFocusing?: boolean;
+  currentView?: string;
+  onToggleFocusDashboard?: () => void;
   onOpenQa: () => void;
 }) {
   const api = window.luminaDesktop;
@@ -55,9 +62,25 @@ export function DesktopTitleBar({
       </div>
       <div className="app-titlebar__center">
         <i />
-        {production ? "LUMINA DESK 1.1 · MVP" : "桌面评审版 · QA BUILD 0.1"}
+        {production ? `LUMINA DESK ${appVersion} · MVP` : "桌面评审版"}
+        {appLabel && <span className="build-label">{appLabel}</span>}
       </div>
       <div className="app-titlebar__actions">
+        {isFocusing && onToggleFocusDashboard && (
+          <button
+            type="button"
+            className="titlebar-collapse"
+            onClick={onToggleFocusDashboard}
+            title={
+              currentView === "focus"
+                ? "切换到主界面查看热力图、今日频率与待办"
+                : "切换回沉浸专注视图"
+            }
+          >
+            <Icon name="layout" size={13} />
+            {currentView === "focus" ? "主界面" : "沉浸页"}
+          </button>
+        )}
         {!production && (
           <button
             type="button"

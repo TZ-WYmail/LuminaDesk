@@ -1,3 +1,4 @@
+import { appLabel } from "../lib/buildInfo";
 import {
   useCallback,
   useEffect,
@@ -25,16 +26,16 @@ import {
   weekTotals,
 } from "../lib/data";
 import { BrandMark, Icon } from "./icons";
-import { Sparkline } from "./Sparkline";
+import { cycleKpmGameSkin, computeCareerOrbitStats } from "../lib/kpmGame";
+import { OrbitCompanion } from "./OrbitCompanion";
+import { TodayRhythmChart } from "./TodayRhythmChart";
 
 export function DesktopWidget() {
   const [state, setState] = useState<DesktopState | null>(null);
+  const [settings, setSettings] = useState<Settings>(() => readStoredSettings());
   const [sessions, setSessions] = useState<Session[]>([]);
   const [recovery, setRecovery] = useState<RecoveryRecord | null>(null);
   const [todayStamp, setTodayStamp] = useState(() => dateKey(new Date()));
-  const [kpmHistory, setKpmHistory] = useState<number[]>(() =>
-    Array.from({ length: 24 }, () => 0),
-  );
 
   const dragRef = useRef<{
     pointerId: number;
@@ -53,6 +54,7 @@ export function DesktopWidget() {
     const onStorage = (event: StorageEvent) => {
       if (event.key === SETTINGS_STORAGE_KEY) {
         settingsCache = readStoredSettings();
+        setSettings(settingsCache);
         apply();
       }
     };
@@ -69,6 +71,7 @@ export function DesktopWidget() {
 
     const unsub = api?.onSettingsUpdated?.((payload) => {
       settingsCache = { ...readStoredSettings(), ...(payload as Partial<Settings>) };
+      setSettings(settingsCache);
       apply();
     });
     const unsubTheme = api?.onAdaptiveTheme?.((theme) => {
@@ -130,10 +133,20 @@ export function DesktopWidget() {
 
     const unsubState = api.onFocusState?.((next) => {
       if (!alive) return;
-      setState(next);
-      if (next.mode === "focusing") {
-        setKpmHistory((prev) => [...prev.slice(-23), next.kpm]);
-      }
+      setState((prev) => {
+        if (
+          prev &&
+          prev.mode !== "focusing" &&
+          next.mode !== "focusing" &&
+          prev.mode === next.mode &&
+          prev.ghost === next.ghost &&
+          (prev.latestFinished?.session.id ?? null) ===
+            (next.latestFinished?.session.id ?? null)
+        ) {
+          return prev;
+        }
+        return next;
+      });
     });
     const unsubSessions = api.onSessionsUpdated?.(() => {
       if (alive) void loadSessions();
@@ -144,7 +157,6 @@ export function DesktopWidget() {
     const unsubFinished = api.onFocusFinished?.(() => {
       if (alive) {
         void loadSessions();
-        setKpmHistory(Array.from({ length: 24 }, () => 0));
       }
     });
 
@@ -177,15 +189,6 @@ export function DesktopWidget() {
     const best = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
     return best ? `${String(best[0]).padStart(2, "0")}:00` : null;
   }, [days]);
-
-  const nowClock = new Date();
-  const nowPercent = Math.min(
-    100,
-    Math.max(
-      0,
-      ((nowClock.getHours() * 60 + nowClock.getMinutes() - 360) / 1080) * 100,
-    ),
-  );
 
   const justDraggedRef = useRef(false);
 
@@ -265,7 +268,7 @@ export function DesktopWidget() {
   return (
     <div className="dw-root">
       <div
-        className="dw-card"
+        className={`dw-card ${settings.lowPower ? "is-low-power" : ""}`}
         role="button"
         tabIndex={0}
         aria-label="点击打开完整澄镜专注界面"
@@ -292,6 +295,7 @@ export function DesktopWidget() {
             </div>
           </div>
           <div className="dw-head-right">
+            {appLabel && <span className="build-label">{appLabel}</span>}
             <span className="dw-streak">
               {streak > 0 ? (
                 <>
@@ -349,6 +353,11 @@ export function DesktopWidget() {
               <span>
                 <i className="rec-dot" />
                 {scene.name} · {state.paused ? "已暂停" : "实时记录中"}
+                {state.timelapseEnabled && (
+                  <em className="dw-lapse-tag">
+                    LAPSE {state.timelapseFrames ?? 0}帧
+                  </em>
+                )}
               </span>
               <b>{state.countUp ? "正计时" : `${Math.round(focusProgress * 100)}%`}</b>
             </div>
@@ -377,19 +386,51 @@ export function DesktopWidget() {
               </div>
             </div>
 
-            <div className="dw-chart">
-              <div>
-                <span>输入节律</span>
-                <small>
-                  按键 {state.keyCount} · 删除 {state.deleteCount} · 点击{" "}
-                  {state.clickCount}
-                </small>
-              </div>
-              <Sparkline data={kpmHistory} width={170} height={36} />
-            </div>
+            {(settings.kpmGameEnabled ?? true) && (
+              <OrbitCompanion
+                distance={state.orbitDistance ?? 0}
+                careerDistance={
+                  computeCareerOrbitStats(sessions, state.orbitDistance ?? 0)
+                    .totalDistance
+                }
+                kpm={state.kpm}
+                deleteRate={state.deleteRate}
+                scene={state.scene}
+                paused={state.paused}
+                lowPower={settings.lowPower}
+                skin={settings.kpmGameSkin ?? "orbit"}
+                velocity={state.orbitVelocity}
+                resonanceSec={state.orbitResonanceSec}
+                compact
+                onToggleSkin={() => {
+                  const nextSkin = cycleKpmGameSkin(
+                    settings.kpmGameSkin ?? "orbit",
+                  );
+                  const nextSettings: Settings = {
+                    ...readStoredSettings(),
+                    ...settings,
+                    kpmGameSkin: nextSkin,
+                  };
+                  setSettings(nextSettings);
+                  window.localStorage.setItem(
+                    SETTINGS_STORAGE_KEY,
+                    JSON.stringify(nextSettings),
+                  );
+                  window.luminaDesktop?.notifySettingsChanged?.(nextSettings);
+                }}
+              />
+            )}
+
+            <TodayRhythmChart
+              sessions={today.sessions}
+              liveState={state}
+              isToday
+              variant="widget"
+              onSelectOverview={() => openFullApp("dashboard")}
+            />
 
             <div className="dw-today-strip">
-              <span>今日已完成 {today.sessions.length} 段</span>
+              <span>今日已完成 {today.sessions.length} 段 · 点击打开主界面</span>
               <b>累计 {formatMinutes(todayTotals.minutes)}</b>
             </div>
           </div>
@@ -440,42 +481,17 @@ export function DesktopWidget() {
               </div>
             </div>
 
-            <div className="dw-track">
-              <div className="dw-track-head">
-                <span>今日轨迹</span>
-                <span>
-                  {today.sessions.length
-                    ? `${today.sessions[0].start} 开始`
-                    : "等待开始"}
-                </span>
-              </div>
-              <div className="dw-track-rail">
-                {today.sessions.map((session) => {
-                  const [h, m] = session.start.split(":").map(Number);
-                  const start = h * 60 + m;
-                  const left = Math.max(0, ((start - 360) / 1080) * 100);
-                  const width = Math.min(
-                    100 - left,
-                    (session.minutes / 1080) * 100,
-                  );
-                  return (
-                    <span
-                      key={session.id}
-                      className="dw-track-seg"
-                      style={{
-                        left: `${left}%`,
-                        width: `${Math.max(1.8, width)}%`,
-                      }}
-                    />
-                  );
-                })}
-                <span className="dw-track-now" style={{ left: `${nowPercent}%` }} />
-              </div>
-            </div>
+            <TodayRhythmChart
+              sessions={today.sessions}
+              liveState={state}
+              isToday
+              variant="widget"
+              onSelectOverview={() => openFullApp(`day:${today.key}`)}
+            />
 
-            <div className="dw-heat">
+            <div className="dw-heat" data-stop-open>
               <div className="dw-heat-head">
-                <span>近 22 周热力</span>
+                <span>近 22 周热力 · 点击格子回顾</span>
                 <span className="dw-heat-legend">
                   少
                   {[0, 1, 2, 3, 4].map((lvl) => (
@@ -492,11 +508,20 @@ export function DesktopWidget() {
               >
                 {columns.map((weekCol) =>
                   weekCol.cells.map((cell) => (
-                    <i
+                    <button
                       key={cell.key}
-                      className={`heat-cell level-${cell.level} ${
+                      type="button"
+                      disabled={cell.future}
+                      title={`${cell.key} · ${cell.minutes} 分钟（点击回顾当日数据）`}
+                      className={`heat-cell dw-heat-cell-btn level-${cell.level} ${
                         cell.future ? "is-future" : ""
                       }`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        if (!cell.future) {
+                          openFullApp(`day:${cell.key}`);
+                        }
+                      }}
                     />
                   )),
                 )}

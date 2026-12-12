@@ -128,7 +128,21 @@ export function installTauriBridge() {
     startRest: (minutes) =>
       invoke("start_rest", minutes != null ? { minutes } : {}) as Promise<DesktopState>,
     finishRest: () => invoke("finish_rest") as Promise<DesktopState>,
+    shuffleRestRoutine: () => invoke("shuffle_rest_routine") as Promise<DesktopState>,
+    setRestRoutine: (routineId) =>
+      invoke("set_rest_routine", { routineId }) as Promise<DesktopState>,
     snoozeDrift: (minutes) => invoke("snooze_drift", { minutes }) as Promise<DesktopState>,
+    snoozePosture: (minutes) => invoke("snooze_posture", { minutes }) as Promise<DesktopState>,
+    getPostureStatus: () => invoke("get_posture_status") as Promise<PostureRuntimeStatus>,
+    downloadPostureModel: () => invoke("download_posture_model") as Promise<PostureRuntimeStatus>,
+    probePosturePose: () => invoke("probe_posture_pose") as Promise<PosturePoseSample>,
+    calibratePostureBaseline: () =>
+      invoke("calibrate_posture_baseline") as Promise<PostureRuntimeStatus>,
+    clearPostureBaseline: () =>
+      invoke("clear_posture_baseline") as Promise<PostureRuntimeStatus>,
+    checkAppUpdate: () => invoke("check_app_update") as Promise<AppUpdateInfo>,
+    installAppUpdate: (params) =>
+      invoke("install_app_update", params) as Promise<AppUpdateInstallResult>,
     setTimerExpanded: (expanded) => fire("set_timer_expanded", { expanded }),
     setGhost: (active) =>
       invoke("set_ghost", active != null ? { active } : {}) as Promise<boolean>,
@@ -152,5 +166,31 @@ export function installTauriBridge() {
     clearRecovery: () => invoke("clear_recovery") as Promise<boolean>,
     listSessions: () => invoke("list_sessions") as Promise<Array<Record<string, unknown>>>,
     saveSession: (session) => invoke("save_session", { session }) as Promise<boolean>,
+    listTodos: () => invoke("list_todos") as Promise<Array<Record<string, unknown>>>,
+    upsertTodo: (todo) => invoke("upsert_todo", { todo }) as Promise<Record<string, unknown>>,
+    deleteTodo: (id) => invoke("delete_todo", { id }) as Promise<boolean>,
+    onTodosUpdated: (callback) => listenEvent<void>("todos:updated", () => callback()),
+    getTimelapseStatus: () => invoke("get_timelapse_status") as Promise<TimelapseStatus>,
+    getTimelapseConfig: () => invoke("get_timelapse_config") as Promise<TimelapseConfig>,
+    setTimelapseConfig: (config) =>
+      invoke("set_timelapse_config", { config }) as Promise<TimelapseConfig>,
+    getTimelapseVideo: (sessionId) =>
+      invoke("get_timelapse_video", { sessionId }) as Promise<TimelapseVideoPayload>,
+    deleteTimelapseVideo: (sessionId) =>
+      invoke("delete_timelapse_video", { sessionId }) as Promise<boolean>,
+    openTimelapseFolder: () => invoke("open_timelapse_folder") as Promise<boolean>,
+    getSyncConfig: () => invoke("get_sync_config") as Promise<SyncConfigPublic>,
+    updateSyncConfig: (patch) =>
+      invoke("update_sync_config", { patch }) as Promise<SyncConfigPublic>,
+    startDropboxAuth: (appKey, openBrowser = true) =>
+      invoke("start_dropbox_auth", { appKey, openBrowser }) as Promise<PkceStartResult>,
+    finishDropboxAuth: (code, verifier) =>
+      invoke("finish_dropbox_auth", {
+        code,
+        ...(verifier ? { verifier } : {}),
+      }) as Promise<SyncConfigPublic>,
+    syncNow: () => invoke("sync_now") as Promise<SyncResult>,
+    onSyncUpdated: (callback) => listenEvent<SyncConfigPublic>("sync:updated", callback),
+    openExternalUrl: (url) => invoke("open_external_url", { url }) as Promise<boolean>,
   };
 }
