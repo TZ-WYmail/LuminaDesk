@@ -9,6 +9,8 @@ export function SettingsPanel({
   settings,
   adaptiveTheme,
   production,
+  initialUpdateInfo = null,
+  onUpdateInfoChange,
   onChange,
   onRefreshTheme,
   onOpenSync,
@@ -21,6 +23,8 @@ export function SettingsPanel({
   settings: Settings;
   adaptiveTheme?: AdaptiveTheme | null;
   production: boolean;
+  initialUpdateInfo?: AppUpdateInfo | null;
+  onUpdateInfoChange?: (info: AppUpdateInfo | null) => void;
   onChange: (patch: Partial<Settings>) => void;
   onRefreshTheme?: () => void;
   onOpenSync?: () => void;
@@ -37,9 +41,15 @@ export function SettingsPanel({
     maxStorageMb: 2048,
   });
   const [tlStatus, setTlStatus] = useState<TimelapseStatus | null>(null);
-  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(
+    initialUpdateInfo,
+  );
   const [updateBusy, setUpdateBusy] = useState<"check" | "install" | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialUpdateInfo) setUpdateInfo(initialUpdateInfo);
+  }, [initialUpdateInfo]);
 
   useEffect(() => {
     const api = window.luminaDesktop;
@@ -79,6 +89,11 @@ export function SettingsPanel({
     try {
       const info = await api.checkAppUpdate();
       setUpdateInfo(info);
+      onUpdateInfoChange?.(info);
+      window.localStorage.setItem(
+        "luminadesk.lastUpdateCheckAt",
+        String(Date.now()),
+      );
       onToast(info.statusMessage);
     } catch (err) {
       setUpdateError(String(err));
@@ -575,12 +590,43 @@ export function SettingsPanel({
             <section className="settings-section update-box">
               <div className="settings-section__title">
                 <span>自动检查与升级</span>
-                <small>SHA256 校验</small>
+                <small>SHA256SUMS + pkexec</small>
+              </div>
+              <div className="settings-toggle-row">
+                <div>
+                  <b>启动时自动检查更新</b>
+                  <span>后台静默核对 GitHub Releases（每 6 小时最多一次）</span>
+                </div>
+                <Toggle
+                  checked={settings.autoCheckUpdates ?? true}
+                  onChange={(autoCheckUpdates) => onChange({ autoCheckUpdates })}
+                  label="启动时自动检查更新"
+                />
               </div>
               <p className="update-box__msg">
                 {updateInfo?.statusMessage ??
-                  "从 GitHub Releases 核对最新版本与 SHA256SUMS 校验和（免本机手编）。"}
+                  `当前版本 v${appVersion} · 将从 GitHub Releases 核对最新版 .deb 与 SHA256SUMS。`}
               </p>
+              {updateInfo && (
+                <div className="update-meta-row">
+                  <span>
+                    运行模式：
+                    {updateInfo.installKind === "deb"
+                      ? ".deb 系统安装"
+                      : updateInfo.installKind === "appimage"
+                        ? "AppImage 便携版"
+                        : "开发构建"}
+                  </span>
+                  {updateInfo.assetSize ? (
+                    <span>
+                      {(updateInfo.assetSize / (1024 * 1024)).toFixed(1)} MB
+                    </span>
+                  ) : null}
+                </div>
+              )}
+              {updateInfo?.hasUpdate && updateInfo.releaseNotes && (
+                <pre className="update-notes">{updateInfo.releaseNotes.trim()}</pre>
+              )}
               {updateError && <p className="update-box__err">{updateError}</p>}
               <div className="settings-actions">
                 <button

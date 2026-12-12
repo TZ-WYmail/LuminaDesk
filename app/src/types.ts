@@ -72,6 +72,7 @@ export interface Settings {
   restAudioCue?: boolean;
   kpmGameEnabled?: boolean;
   kpmGameSkin?: KpmGameSkin;
+  autoCheckUpdates?: boolean;
 }
 
 export interface FocusConfig {

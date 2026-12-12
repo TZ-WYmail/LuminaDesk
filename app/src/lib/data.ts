@@ -101,6 +101,7 @@ export const DEFAULT_SETTINGS: Settings = {
   restAudioCue: true,
   kpmGameEnabled: true,
   kpmGameSkin: "orbit",
+  autoCheckUpdates: true,
 };
 
 export const SETTINGS_STORAGE_KEY = "luminadesk.settings";

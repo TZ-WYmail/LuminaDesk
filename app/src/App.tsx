@@ -206,12 +206,14 @@ export default function App() {
   const [syncOpen, setSyncOpen] = useState(params.has("sync"));
   const [postureOpen, setPostureOpen] = useState(false);
   const [postureRevision, setPostureRevision] = useState(0);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [qaOpen, setQaOpen] = useState(params.has("qa"));
   const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
   const latestRecapRef = useRef<RecapData | null>(null);
   const prevDesktopModeRef = useRef<string | null>(null);
   const skipSettingsBroadcastRef = useRef(false);
+  const autoCheckedUpdateRef = useRef(false);
 
   const hasNativeTodos = Boolean(window.luminaDesktop?.listTodos);
   const localSessions = productionMode ? remoteSessions : added;
@@ -296,6 +298,37 @@ export default function App() {
     refreshRemoteTodos,
     refreshSyncConfig,
   ]);
+
+  useEffect(() => {
+    const checkUpdate = window.luminaDesktop?.checkAppUpdate;
+    if (
+      !productionMode ||
+      !checkUpdate ||
+      !(settings.autoCheckUpdates ?? true) ||
+      autoCheckedUpdateRef.current
+    ) {
+      return;
+    }
+    const lastKey = "luminadesk.lastUpdateCheckAt";
+    const lastAt = Number(window.localStorage.getItem(lastKey) || "0");
+    if (Number.isFinite(lastAt) && Date.now() - lastAt < 6 * 3600_000) {
+      autoCheckedUpdateRef.current = true;
+      return;
+    }
+    autoCheckedUpdateRef.current = true;
+    const timer = window.setTimeout(() => {
+      window.localStorage.setItem(lastKey, String(Date.now()));
+      checkUpdate()
+        .then((info) => {
+          setUpdateInfo(info);
+          if (info.hasUpdate && info.latestVersion) {
+            showToast(`发现新版本 v${info.latestVersion} · 可在设置中一键升级`);
+          }
+        })
+        .catch(() => undefined);
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [settings.autoCheckUpdates, showToast]);
 
   useEffect(() => {
     const api = window.luminaDesktop;
@@ -833,6 +866,7 @@ export default function App() {
             postureRevision={postureRevision}
             kpmGameEnabled={settings.kpmGameEnabled ?? true}
             kpmGameSkin={settings.kpmGameSkin ?? "orbit"}
+            availableUpdate={updateInfo?.hasUpdate ? updateInfo : null}
             onSelectKpmSkin={(kpmGameSkin) =>
               setSettings((prev) => ({ ...prev, kpmGameSkin }))
             }
@@ -965,6 +999,8 @@ export default function App() {
           settings={settings}
           adaptiveTheme={adaptiveTheme}
           production={productionMode}
+          initialUpdateInfo={updateInfo}
+          onUpdateInfoChange={setUpdateInfo}
           onChange={(patch) =>
             setSettings((previous) => ({ ...previous, ...patch }))
           }

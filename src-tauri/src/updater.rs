@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -243,7 +244,13 @@ pub fn check_for_update() -> Result<AppUpdateInfo, String> {
         .find(|a| a.name == "SHA256SUMS" && is_trusted_release_url(&a.browser_download_url));
 
     let status_message = if has_update {
-        format!("发现新版本 v{latest_version}（当前 v{current_version}）")
+        if chosen_asset.is_none() {
+            format!("发现新版本 v{latest_version}，但未找到匹配的系统安装包，可打开发行页查看")
+        } else if sha256_asset.is_none() {
+            format!("发现新版本 v{latest_version}（缺少 SHA256SUMS 校验文件，建议前往发行页核对下载）")
+        } else {
+            format!("发现新版本 v{latest_version}（当前 v{current_version}）")
+        }
     } else {
         format!("当前已是最新版本 v{current_version}")
     };
@@ -265,14 +272,36 @@ pub fn check_for_update() -> Result<AppUpdateInfo, String> {
 }
 
 fn spawn_delayed_relaunch(executable: &Path) {
-    // Wait briefly so the old process exits and releases tauri-plugin-single-instance lock first.
-    let _ = Command::new("sh")
-        .args(["-c", "sleep 1; exec \"$1\"", "luminadesk-relaunch"])
+    // Run in a detached process group and wait long enough for quit_application() to exit
+    // cleanly and release the tauri-plugin-single-instance socket before starting the new binary.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 1.2; exec \"$1\"", "luminadesk-relaunch"])
         .arg(executable)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .process_group(0);
+    let _ = cmd.spawn();
+}
+
+fn cleanup_stale_update_files(updates_dir: &Path, keep_name: &str) {
+    let Ok(entries) = fs::read_dir(updates_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name != keep_name
+            && (name.ends_with(".deb") || name.ends_with(".AppImage") || name.ends_with(".part"))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 pub fn download_and_install_update(
@@ -334,6 +363,7 @@ pub fn download_and_install_update(
     drop(bytes);
 
     fs::rename(&part_path, &final_path).map_err(|e| format!("保存更新包失败: {e}"))?;
+    cleanup_stale_update_files(&updates_dir, asset_name);
     let saved_str = final_path.to_string_lossy().to_string();
 
     let kind = detect_install_kind();
@@ -442,5 +472,20 @@ mod tests {
         ));
         assert!(!is_trusted_release_url("https://evil.example.com/payload.deb"));
         assert!(!is_trusted_release_url("http://github.com/TZ-WYmail/LuminaDesk/x"));
+    }
+
+    #[test]
+    fn cleans_stale_installers_while_keeping_latest_file() {
+        let dir = std::env::temp_dir().join(format!("lumina-updater-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("LuminaDesk_1.5.0_amd64.deb"), b"old").unwrap();
+        fs::write(dir.join("LuminaDesk_1.6.2_amd64.deb.part"), b"part").unwrap();
+        fs::write(dir.join("LuminaDesk_1.6.2_amd64.deb"), b"new").unwrap();
+        cleanup_stale_update_files(&dir, "LuminaDesk_1.6.2_amd64.deb");
+        assert!(!dir.join("LuminaDesk_1.5.0_amd64.deb").exists());
+        assert!(!dir.join("LuminaDesk_1.6.2_amd64.deb.part").exists());
+        assert!(dir.join("LuminaDesk_1.6.2_amd64.deb").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

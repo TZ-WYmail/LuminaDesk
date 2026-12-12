@@ -65,6 +65,7 @@ export function Dashboard({
   postureRevision = 0,
   kpmGameEnabled = true,
   kpmGameSkin = "orbit",
+  availableUpdate = null,
   onSelectKpmSkin,
   onCycleTimerMode,
   onClearRequestedDayKey,
@@ -96,6 +97,7 @@ export function Dashboard({
   postureRevision?: number;
   kpmGameEnabled?: boolean;
   kpmGameSkin?: KpmGameSkin;
+  availableUpdate?: AppUpdateInfo | null;
   onSelectKpmSkin?: (skin: KpmGameSkin) => void;
   onCycleTimerMode?: () => void;
   onClearRequestedDayKey?: () => void;
@@ -309,6 +311,17 @@ export function Dashboard({
               )}
             </span>
           </div>
+          {availableUpdate?.hasUpdate && availableUpdate.latestVersion && (
+            <button
+              type="button"
+              className="update-pill-btn"
+              onClick={onOpenSettings}
+              title={`点击打开设置升级至 v${availableUpdate.latestVersion}`}
+            >
+              <Icon name="download" size={13} />
+              <span>发现 v{availableUpdate.latestVersion}</span>
+            </button>
+          )}
           <button
             type="button"
             className={`sync-pill-btn ${syncConfig?.enabled && syncConnected ? "is-synced" : ""}`}
@@ -319,12 +332,17 @@ export function Dashboard({
             <span>{syncConfig?.enabled && syncConnected ? "Dropbox 已连" : "数据同步"}</span>
           </button>
           <button
-            className="icon-btn"
+            className="icon-btn icon-btn--badge"
             onClick={onOpenSettings}
             aria-label="打开外观与隐私设置"
-            title="外观与隐私设置"
+            title={
+              availableUpdate?.hasUpdate && availableUpdate.latestVersion
+                ? `外观与隐私设置（可升级至 v${availableUpdate.latestVersion}）`
+                : "外观与隐私设置"
+            }
           >
             <Icon name="settings" size={17} />
+            {availableUpdate?.hasUpdate && <i className="icon-btn__dot" aria-hidden="true" />}
           </button>
         </div>
       </header>
