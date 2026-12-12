@@ -140,6 +140,9 @@ export function installTauriBridge() {
       invoke("calibrate_posture_baseline") as Promise<PostureRuntimeStatus>,
     clearPostureBaseline: () =>
       invoke("clear_posture_baseline") as Promise<PostureRuntimeStatus>,
+    checkAppUpdate: () => invoke("check_app_update") as Promise<AppUpdateInfo>,
+    installAppUpdate: (params) =>
+      invoke("install_app_update", params) as Promise<AppUpdateInstallResult>,
     setTimerExpanded: (expanded) => fire("set_timer_expanded", { expanded }),
     setGhost: (active) =>
       invoke("set_ghost", active != null ? { active } : {}) as Promise<boolean>,

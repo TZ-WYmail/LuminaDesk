@@ -1,5 +1,6 @@
 # Dependencies and build output
 node_modules/
+/pnpm-lock.yaml
 dist/
 app/dist-dev/
 app/dist-staging/

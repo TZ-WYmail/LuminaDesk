@@ -6,6 +6,7 @@ mod store;
 mod sync;
 mod telemetry;
 mod timelapse;
+mod updater;
 mod wallpaper;
 
 use rusqlite::Connection;
@@ -2104,6 +2105,40 @@ fn snooze_posture(app: tauri::AppHandle, state: State<AppState>, minutes: u64) -
     build_desktop_state(&state)
 }
 
+#[tauri::command]
+async fn check_app_update() -> Result<updater::AppUpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(updater::check_for_update)
+        .await
+        .map_err(|e| format!("检查更新任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: tauri::AppHandle,
+    asset_name: String,
+    asset_url: String,
+    sha256_url: String,
+) -> Result<updater::AppUpdateInstallResult, String> {
+    let data_dir = {
+        let state = app.state::<AppState>();
+        state.data_dir.clone()
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        updater::download_and_install_update(&data_dir, &asset_name, &asset_url, &sha256_url)
+    })
+    .await
+    .map_err(|e| format!("安装更新任务异常: {e}"))??;
+
+    if result.relaunched {
+        let app_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            quit_application(&app_handle);
+        });
+    }
+    Ok(result)
+}
+
 fn main() {
     if std::env::var_os("GDK_BACKEND").is_none() {
         std::env::set_var("GDK_BACKEND", "x11");
@@ -2306,6 +2341,8 @@ fn main() {
             finish_dropbox_auth,
             sync_now,
             open_external_url,
+            check_app_update,
+            install_app_update,
             get_recovery,
             clear_recovery,
             get_app_info,

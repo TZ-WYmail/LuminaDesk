@@ -98,3 +98,9 @@ sqlite3 -bail "$backup" 'PRAGMA integrity_check;'
 ```
 
 若需回滚，校验旧 Release 的安装包，关闭应用并先备份当前数据库，再恢复与旧版本匹配的备份。应用只执行向前的 schema 迁移。恢复旧快照会把记录恢复至备份时点。
+
+## 自动化构建与免重编更新
+
+1. **前端 UI 改动免重编（HMR 热更新）**：直接运行 `pnpm dev:tauri`（等价于 `cargo tauri dev --config src-tauri/tauri.dev.conf.json`），使用独立 `LuminaDesk-Dev/` 数据目录，改完 React/CSS 即刻刷新。
+2. **本机改完代码一键更新 `.deb` 安装版**：运行 `pnpm local:upgrade`（或 `bash scripts/install-local-deb.sh --bump patch`），自动运行 `tsc --noEmit` + `cargo test --locked`、优先启用本机 `sccache`/`mold`/`lld` 编译 `.deb`、安全退出旧进程安装并自动重启。
+3. **免本地编译同步云端成品**：普通用户可在「设置 → 自动检查与升级」中从 GitHub Releases 检查并校验 `SHA256SUMS` 一键升级；命令行可执行 `pnpm remote:upgrade`（`scripts/sync-ci-build.sh`）直接拉取并校验安装最新 Release `.deb`。

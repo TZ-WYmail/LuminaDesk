@@ -1,5 +1,13 @@
 {
   "name": "luminadesk-workspace",
   "private": true,
-  "packageManager": "pnpm@12.15.0"
+  "packageManager": "pnpm@12.15.0",
+  "scripts": {
+    "dev:tauri": "cargo tauri dev --config src-tauri/tauri.dev.conf.json",
+    "local:upgrade": "bash scripts/install-local-deb.sh",
+    "remote:upgrade": "bash scripts/sync-ci-build.sh",
+    "version:check": "node scripts/set-version.mjs --check",
+    "version:set": "node scripts/set-version.mjs",
+    "test:all": "node scripts/set-version.mjs --check && pnpm --dir app build:prod && cargo test --locked --manifest-path src-tauri/Cargo.toml"
+  }
 }

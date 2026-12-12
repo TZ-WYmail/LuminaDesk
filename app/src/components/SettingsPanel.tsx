@@ -37,6 +37,9 @@ export function SettingsPanel({
     maxStorageMb: 2048,
   });
   const [tlStatus, setTlStatus] = useState<TimelapseStatus | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateBusy, setUpdateBusy] = useState<"check" | "install" | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   useEffect(() => {
     const api = window.luminaDesktop;
@@ -66,6 +69,48 @@ export function SettingsPanel({
       onChange({ timelapse: patch.enabled });
     }
     void window.luminaDesktop?.setTimelapseConfig?.(next);
+  };
+
+  const handleCheckUpdate = async () => {
+    const api = window.luminaDesktop;
+    if (!api?.checkAppUpdate) return;
+    setUpdateBusy("check");
+    setUpdateError(null);
+    try {
+      const info = await api.checkAppUpdate();
+      setUpdateInfo(info);
+      onToast(info.statusMessage);
+    } catch (err) {
+      setUpdateError(String(err));
+    } finally {
+      setUpdateBusy(null);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    const api = window.luminaDesktop;
+    if (
+      !api?.installAppUpdate ||
+      !updateInfo?.assetName ||
+      !updateInfo?.assetUrl ||
+      !updateInfo?.sha256Url
+    ) {
+      return;
+    }
+    setUpdateBusy("install");
+    setUpdateError(null);
+    try {
+      const res = await api.installAppUpdate({
+        assetName: updateInfo.assetName,
+        assetUrl: updateInfo.assetUrl,
+        sha256Url: updateInfo.sha256Url,
+      });
+      onToast(res.message);
+    } catch (err) {
+      setUpdateError(String(err));
+    } finally {
+      setUpdateBusy(null);
+    }
   };
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -509,12 +554,68 @@ export function SettingsPanel({
               <BrandLine />
               <span>
                 LuminaDesk {appVersion} · {production ? "MVP" : "桌面评审版"}
+                {updateInfo?.installKind ? ` · ${updateInfo.installKind}` : ""}
               </span>
             </div>
             <button type="button" className="text-btn" onClick={onReset}>
               恢复默认外观
             </button>
           </section>
+
+          {window.luminaDesktop?.checkAppUpdate && (
+            <section className="settings-section update-box">
+              <div className="settings-section__title">
+                <span>自动检查与升级</span>
+                <small>SHA256 校验</small>
+              </div>
+              <p className="update-box__msg">
+                {updateInfo?.statusMessage ??
+                  "从 GitHub Releases 核对最新版本与 SHA256SUMS 校验和（免本机手编）。"}
+              </p>
+              {updateError && <p className="update-box__err">{updateError}</p>}
+              <div className="settings-actions">
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  disabled={updateBusy !== null}
+                  onClick={() => void handleCheckUpdate()}
+                >
+                  <Icon name="refresh" size={14} />
+                  {updateBusy === "check" ? "正在检查…" : "检查更新"}
+                </button>
+                {updateInfo?.hasUpdate &&
+                  updateInfo.assetName &&
+                  updateInfo.assetUrl &&
+                  updateInfo.sha256Url && (
+                    <button
+                      type="button"
+                      className="ghost-btn update-install-btn"
+                      disabled={updateBusy !== null}
+                      onClick={() => void handleInstallUpdate()}
+                    >
+                      <Icon name="download" size={14} />
+                      {updateBusy === "install"
+                        ? "下载校验并升级中…"
+                        : `升级至 v${updateInfo.latestVersion}`}
+                    </button>
+                  )}
+                {updateInfo?.htmlUrl && (
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() =>
+                      void window.luminaDesktop?.openExternalUrl?.(
+                        updateInfo.htmlUrl!,
+                      )
+                    }
+                  >
+                    <Icon name="link" size={14} />
+                    发行页
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
         </div>
       </aside>
     </div>

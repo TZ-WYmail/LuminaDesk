@@ -92,4 +92,4 @@ jobs:
           fi
           gh release create "$RELEASE_TAG" --draft --verify-tag \
             --title "LuminaDesk $RELEASE_TAG" --generate-notes \
-            *.deb *.AppImage SHA256SUMS
+            *.deb *.AppImage SHA256SUMS latest.json

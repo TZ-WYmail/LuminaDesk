@@ -58,6 +58,12 @@ declare global {
       probePosturePose?: () => Promise<PosturePoseSample>;
       calibratePostureBaseline?: () => Promise<PostureRuntimeStatus>;
       clearPostureBaseline?: () => Promise<PostureRuntimeStatus>;
+      checkAppUpdate?: () => Promise<AppUpdateInfo>;
+      installAppUpdate?: (params: {
+        assetName: string;
+        assetUrl: string;
+        sha256Url: string;
+      }) => Promise<AppUpdateInstallResult>;
       setTimerExpanded?: (expanded: boolean) => void;
       setGhost?: (active?: boolean) => Promise<boolean>;
       clearLatestFinished?: () => void;
@@ -136,6 +142,29 @@ declare global {
     keypoints: Array<[number, number, number]>; // [y, x, confidence] normalized 0..1
     issue?: string | null;
     message?: string | null;
+  }
+
+  interface AppUpdateInfo {
+    currentVersion: string;
+    latestVersion?: string | null;
+    hasUpdate: boolean;
+    installKind: "deb" | "appimage" | "dev" | string;
+    assetName?: string | null;
+    assetUrl?: string | null;
+    assetSize?: number | null;
+    sha256Url?: string | null;
+    releaseNotes?: string | null;
+    htmlUrl?: string | null;
+    publishedAt?: string | null;
+    statusMessage: string;
+  }
+
+  interface AppUpdateInstallResult {
+    ok: boolean;
+    installed: boolean;
+    relaunched: boolean;
+    savedPath: string;
+    message: string;
   }
 
   interface TimelapseConfig {
