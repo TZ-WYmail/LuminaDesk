@@ -6,10 +6,18 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 const DROPBOX_TOKEN_URL: &str = "https://api.dropboxapi.com/oauth2/token";
 const DROPBOX_DOWNLOAD_URL: &str = "https://content.dropboxapi.com/2/files/download";
 const DROPBOX_UPLOAD_URL: &str = "https://content.dropboxapi.com/2/files/upload";
+const MAX_SYNC_BUNDLE_BYTES: usize = 32 * 1024 * 1024;
+static PROXY_RESOLVE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn warm_proxy_resolver() {
+    let _guard = PROXY_RESOLVE_LOCK.lock();
+    let _ = ProxyResolver::default();
+}
 
 fn default_mode() -> String {
     "dropbox_api".into()
@@ -479,8 +487,7 @@ impl SyncConfig {
         let file_path = folder.join("luminadesk-sync.json");
 
         let remote_bundle: Option<SyncBundle> = if file_path.exists() {
-            let text = fs::read_to_string(&file_path)
-                .map_err(|e| format!("读取同步文件失败: {e}"))?;
+            let text = read_bounded_string(&file_path, MAX_SYNC_BUNDLE_BYTES, "同步文件")?;
             Some(
                 serde_json::from_str::<SyncBundle>(&text)
                     .map_err(|e| format!("同步文件 JSON 格式损坏: {e}"))?,
@@ -534,8 +541,11 @@ impl SyncConfig {
         let tmp_dl = data_dir.join(".dropbox-download.tmp");
         let _ = fs::remove_file(&tmp_dl);
 
+        let max_dl_str = MAX_SYNC_BUNDLE_BYTES.to_string();
         let dl_out = dropbox_curl(DROPBOX_DOWNLOAD_URL, "25")?
             .args([
+                "--max-filesize",
+                &max_dl_str,
                 "-o",
                 tmp_dl.to_str().unwrap_or("/tmp/lumina-dbx-dl.tmp"),
                 "-w",
@@ -551,8 +561,13 @@ impl SyncConfig {
             .map_err(|e| format!("网络请求调用失败: {e}"))?;
 
         let status_code = String::from_utf8_lossy(&dl_out.stdout).trim().to_string();
-        let body_bytes = fs::read(&tmp_dl).unwrap_or_default();
-        let _ = fs::remove_file(&tmp_dl);
+        let body_bytes = if tmp_dl.exists() {
+            let res = read_bounded_bytes(&tmp_dl, MAX_SYNC_BUNDLE_BYTES, "远端同步文件");
+            let _ = fs::remove_file(&tmp_dl);
+            res?
+        } else {
+            Vec::new()
+        };
         check_sync_curl(&dl_out, "下载")?;
 
         let remote_bundle: Option<SyncBundle> = if status_code == "200" {
@@ -664,9 +679,14 @@ fn dropbox_curl(url: &str, max_time: &str) -> Result<Command, String> {
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
     if !explicit_proxy {
-        let routes = ProxyResolver::default()
-            .lookup(url, None::<&Cancellable>)
-            .map_err(|error| format!("无法读取 Dropbox 的系统代理设置: {error}"))?;
+        let routes = {
+            let _guard = PROXY_RESOLVE_LOCK
+                .lock()
+                .map_err(|_| "代理状态锁异常".to_string())?;
+            ProxyResolver::default()
+                .lookup(url, None::<&Cancellable>)
+                .map_err(|error| format!("无法读取 Dropbox 的系统代理设置: {error}"))?
+        };
         for route in routes {
             let route = route.as_str();
             if route == "direct://" {
@@ -693,10 +713,34 @@ fn check_sync_curl(output: &std::process::Output, stage: &str) -> Result<(), Str
         Ok(())
     } else if output.status.code() == Some(28) {
         Err(format!("Dropbox {stage}超时，请检查网络后重试"))
+    } else if output.status.code() == Some(63) {
+        Err(format!("Dropbox {stage}文件超过体积上限（32 MB）"))
     } else {
         let detail = String::from_utf8_lossy(&output.stderr);
         Err(format!("Dropbox {stage}失败: {}", detail.trim()))
     }
+}
+
+fn read_bounded_bytes(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|e| format!("读取{label}失败: {e}"))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > max_bytes as u64 {
+            return Err(format!("{label}体积超过上限（最大 {} MB）", max_bytes / (1024 * 1024)));
+        }
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取{label}失败: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!("{label}体积超过上限（最大 {} MB）", max_bytes / (1024 * 1024)));
+    }
+    Ok(buf)
+}
+
+fn read_bounded_string(path: &Path, max_bytes: usize, label: &str) -> Result<String, String> {
+    let bytes = read_bounded_bytes(path, max_bytes, label)?;
+    String::from_utf8(bytes).map_err(|e| format!("{label}不是有效的 UTF-8 文本: {e}"))
 }
 
 pub fn build_clean_export_bundle(
@@ -1030,5 +1074,15 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_bounded_bytes_rejects_oversized_files() {
+        let path = std::env::temp_dir().join(format!("lumina-bounded-test-{}.json", store::now_millis()));
+        fs::write(&path, vec![b'a'; 128]).unwrap();
+        assert_eq!(read_bounded_bytes(&path, 128, "测试文件").unwrap().len(), 128);
+        let err = read_bounded_bytes(&path, 64, "测试文件").unwrap_err();
+        assert!(err.contains("超过上限"));
+        let _ = fs::remove_file(&path);
     }
 }

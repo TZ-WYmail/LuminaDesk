@@ -1729,19 +1729,23 @@ fn update_sync_config(
 }
 
 #[tauri::command]
-fn start_dropbox_auth(
-    state: State<AppState>,
+async fn start_dropbox_auth(
+    app: tauri::AppHandle,
     app_key: String,
     open_browser: Option<bool>,
 ) -> Result<sync::PkceStartResult, String> {
     let res = {
+        let state = app.state::<AppState>();
         let mut mgr = state.sync.lock().unwrap();
         let res = mgr.start_pkce(&app_key)?;
         mgr.save(&state.data_dir);
         res
     };
     if open_browser.unwrap_or(true) {
-        launch_browser(&res.auth_url)?;
+        let auth_url = res.auth_url.clone();
+        tauri::async_runtime::spawn_blocking(move || launch_browser(&auth_url))
+            .await
+            .map_err(|error| format!("无法打开系统默认浏览器: {error}"))??;
     }
     Ok(res)
 }
@@ -1783,12 +1787,14 @@ async fn sync_now(app: tauri::AppHandle) -> Result<sync::SyncResult, String> {
 }
 
 #[tauri::command]
-fn open_external_url(url: String) -> Result<bool, String> {
-    let trimmed = url.trim();
+async fn open_external_url(url: String) -> Result<bool, String> {
+    let trimmed = url.trim().to_string();
     if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
         return Err("仅允许打开 HTTP/HTTPS 链接".into());
     }
-    launch_browser(trimmed)?;
+    tauri::async_runtime::spawn_blocking(move || launch_browser(&trimmed))
+        .await
+        .map_err(|error| format!("无法打开系统默认浏览器: {error}"))??;
     Ok(true)
 }
 
@@ -1858,6 +1864,7 @@ fn main() {
 
             let timelapse_mgr = timelapse::TimelapseManager::load(&data_dir);
             let sync_mgr = sync::SyncManager::load(&data_dir);
+            sync::warm_proxy_resolver();
 
             app.manage(AppState {
                 telemetry: Mutex::new(Telemetry::new()),

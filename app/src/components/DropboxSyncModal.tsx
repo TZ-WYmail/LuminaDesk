@@ -221,17 +221,27 @@ export function DropboxSyncModal({
   const handleSaveManualToken = async () => {
     const trimmed = manualToken.trim();
     if (!trimmed) return;
-    await applyPatch({
-      mode: "dropbox_api",
-      accessToken: trimmed,
-      enabled: true,
-    });
-    setManualToken("");
-    setStatusBanner({
-      tone: "ok",
-      text: "已保存手动 Access Token，可立即测试同步。",
-    });
-    onToast("已保存 Dropbox Access Token");
+    setBusy(true);
+    try {
+      await applyPatch({
+        mode: "dropbox_api",
+        accessToken: trimmed,
+        enabled: true,
+      });
+      setManualToken("");
+      setStatusBanner({
+        tone: "ok",
+        text: "已保存手动 Access Token，可立即测试同步。",
+      });
+      onToast("已保存 Dropbox Access Token");
+    } catch (err) {
+      setStatusBanner({
+        tone: "err",
+        text: typeof err === "string" ? err : "保存 Access Token 失败，请重试",
+      });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleSyncNow = async () => {
@@ -483,6 +493,7 @@ export function DropboxSyncModal({
                         <button
                           type="button"
                           className="ghost-btn"
+                          disabled={busy || !manualToken.trim()}
                           onClick={() => void handleSaveManualToken()}
                         >
                           保存令牌
