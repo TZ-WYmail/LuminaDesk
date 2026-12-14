@@ -1,6 +1,6 @@
 # 澄镜专注 · LuminaDesk
 
-> **LuminaDesk 1.6.6 · Tauri 桌面版**
+> **LuminaDesk 1.6.10 · Tauri 桌面版**
 >
 > 专注计时 · 坐姿守护 · 伴学休息 · 心流游伴 · 待办日程 · 自动更新
 
@@ -53,12 +53,12 @@
 
 ## 安装与启动
 
-Linux x86-64 提供 `.deb` 和 AppImage。当前已发布至 `v1.6.6`，安装包可在 [GitHub Releases](https://github.com/TZ-WYmail/LuminaDesk/releases/latest) 下载。
+Linux x86-64 提供 `.deb` 和 AppImage。当前已发布至 `v1.6.10`，安装包可在 [GitHub Releases](https://github.com/TZ-WYmail/LuminaDesk/releases/latest) 下载。
 
 **Debian / Ubuntu**
 
 ```bash
-sudo dpkg -i LuminaDesk_1.6.6_amd64.deb
+sudo dpkg -i LuminaDesk_1.6.10_amd64.deb
 luminadesk
 ```
 
@@ -73,8 +73,8 @@ bash scripts/sync-ci-build.sh
 **AppImage**
 
 ```bash
-chmod +x LuminaDesk_1.6.6_amd64.AppImage
-./LuminaDesk_1.6.6_amd64.AppImage
+chmod +x LuminaDesk_1.6.10_amd64.AppImage
+./LuminaDesk_1.6.10_amd64.AppImage
 ```
 
 缺少 FUSE 时，可在启动命令后加上 `--appimage-extract-and-run`。
@@ -101,8 +101,8 @@ cargo tauri build --bundles deb,appimage
 产物：
 
 ```text
-src-tauri/target/release/bundle/deb/LuminaDesk_1.6.6_amd64.deb
-src-tauri/target/release/bundle/appimage/LuminaDesk_1.6.6_amd64.AppImage
+src-tauri/target/release/bundle/deb/LuminaDesk_1.6.10_amd64.deb
+src-tauri/target/release/bundle/appimage/LuminaDesk_1.6.10_amd64.AppImage
 ```
 
 本机一键测试构建并重装 `.deb`：`bash scripts/install-local-deb.sh`（可带 `--bump patch`）；从 `main` 触发云端正式 Release：`bash scripts/release.sh --bump patch --wait`。验收版 AppImage 的构建和校验步骤见[发布手册](docs/RELEASE_MANUAL.md)。
