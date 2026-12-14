@@ -1,8 +1,8 @@
 # 澄镜专注 · LuminaDesk
 
-> **LuminaDesk 1.5.0 · Tauri 桌面版**
+> **LuminaDesk 1.6.4 · Tauri 桌面版**
 >
-> 专注计时 · 学习节奏 · 待办日程 · 本地 SQLite · 延时摄影
+> 专注计时 · 坐姿守护 · 伴学休息 · 心流游伴 · 待办日程 · 自动更新
 
 ![桌面右侧透明玻璃双组件（默认启动形态）](design/screenshots/desktop-widgets.webp)
 
@@ -44,27 +44,37 @@
 | 延时摄影 | 支持生成、回放和管理本地专注视频 |
 | Dropbox 同步 | 可同步专注记录和待办，视频文件留在本机 |
 | 崩溃恢复和布局记忆 | 重启后可恢复未完成记录和桌面窗口位置 |
+| 坐姿守护 | 纯本地 V4L2 + `ort` 端侧 MoveNet 推理与 15 秒防抖提醒，暂停/休息即释放摄像头 |
+| 休息伴学引导 | 眼保健操、肩颈微瑜伽、4-4-6 呼吸与微活动随机剧本，支持跨窗同步与轻提示音 |
+| 计时视觉与心流游伴 | 精确读秒 / 柔和模糊 / 微光液面三态；KPM 驱动三世界（星穹航线 / 桌隅苔藓 / 深海微潜）6 阶进化与试打沙盒 |
+| 自动检查与升级 | 启动静默核对 GitHub Releases 与 `SHA256SUMS`，支持应用内 `pkexec` 就地升级与自动重启 |
 
 ---
 
 ## 安装与启动
 
-Linux x86-64 提供 `.deb` 和 AppImage。当前分支的 1.5.0 可按下文从源码构建。已发布的安装包可在 [GitHub Releases](https://github.com/TZ-WYmail/LuminaDesk/releases) 下载。
+Linux x86-64 提供 `.deb` 和 AppImage。当前已发布至 `v1.6.4`，安装包可在 [GitHub Releases](https://github.com/TZ-WYmail/LuminaDesk/releases/latest) 下载。
 
 **Debian / Ubuntu**
 
 ```bash
-sudo dpkg -i LuminaDesk_1.5.0_amd64.deb
+sudo dpkg -i LuminaDesk_1.6.4_amd64.deb
 luminadesk
 ```
 
-也可在应用菜单搜索 **「澄镜专注」**。
+也可直接免本机编译拉取最新云端 Release 并完成 SHA256 校验升级：
+
+```bash
+bash scripts/sync-ci-build.sh
+```
+
+或在应用菜单搜索 **「澄镜专注」**。
 
 **AppImage**
 
 ```bash
-chmod +x LuminaDesk_1.5.0_amd64.AppImage
-./LuminaDesk_1.5.0_amd64.AppImage
+chmod +x LuminaDesk_1.6.4_amd64.AppImage
+./LuminaDesk_1.6.4_amd64.AppImage
 ```
 
 缺少 FUSE 时，可在启动命令后加上 `--appimage-extract-and-run`。
@@ -91,11 +101,11 @@ cargo tauri build --bundles deb,appimage
 产物：
 
 ```text
-src-tauri/target/release/bundle/deb/LuminaDesk_1.5.0_amd64.deb
-src-tauri/target/release/bundle/appimage/LuminaDesk_1.5.0_amd64.AppImage
+src-tauri/target/release/bundle/deb/LuminaDesk_1.6.4_amd64.deb
+src-tauri/target/release/bundle/appimage/LuminaDesk_1.6.4_amd64.AppImage
 ```
 
-验收版 AppImage 的构建和校验步骤见[发布手册](docs/RELEASE_MANUAL.md)。
+本机一键测试构建并重装 `.deb`：`bash scripts/install-local-deb.sh`（可带 `--bump patch`）；从 `main` 触发云端正式 Release：`bash scripts/release.sh --bump patch --wait`。验收版 AppImage 的构建和校验步骤见[发布手册](docs/RELEASE_MANUAL.md)。
 
 ---
 
@@ -105,7 +115,7 @@ src-tauri/target/release/bundle/appimage/LuminaDesk_1.5.0_amd64.AppImage
 - 鼠标点击的自动化回归通过辅助功能完成；X11 合成鼠标注入在历史 Tauri 验收中未触发，物理鼠标需实机确认（测试环境限制）。
 - Tauri 托盘使用已弃用的 libayatana，功能可用但有 warning。
 - Linux `.deb` 使用系统 WebKitGTK；AppImage 自带 WebKitGTK。
-- 坐姿检测、云端 AI 和小程序仍待实现。
+- 云端 AI 和小程序仍待实现。
 
 ---
 
@@ -125,4 +135,4 @@ src-tauri/target/release/bundle/appimage/LuminaDesk_1.5.0_amd64.AppImage
 
 ---
 
-> 内部发布候选，暂未指定开源许可证。评审版截图中的「林深」为演示用户。
+> 本项目遵循 [Apache License 2.0](LICENSE)。评审版截图中的「林深」为演示用户。

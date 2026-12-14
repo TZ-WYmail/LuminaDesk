@@ -1,5 +1,28 @@
 # 更新记录
 
+## 1.6.4
+
+- 修复 CI 环境缺失 `ffmpeg` 以及 `release.yml` 在 `cargo test` 前未先构建 `app/dist` 的问题，并在 `check.yml` 补齐 `cargo test --locked`。
+- 完成 `feat/release-environment-isolation` 合入 `main` 并发布首个公开云端正式版 `v1.6.4`（含 `.deb`、`.AppImage`、`SHA256SUMS` 与 `latest.json`）。
+
+## 1.6.3
+
+- 客户端新增启动后台静默查新（每 6 小时最多一次）、主界面更新胶囊与设置角标、设置页「启动时自动检查更新」开关、运行模式/包大小/更新日志展示。
+- 加固 Rust 更新器：使用独立进程组延时拉起新进程避免退出误杀，保存新安装包后自动清理旧缓存文件，并补充缺失校验清单提示。
+- `release.yml` 移除 `--draft` 实现标签推送即直接公开 Release，新增 `workflow_dispatch` 与一键发版脚本 `scripts/release.sh`。
+
+## 1.6.2
+
+- KPM 伴学小游戏升级为三套差异化世界（星穹航线 / 桌隅苔藓 / 深海微潜）与 6 阶矢量外观进化，全部采用零模糊纯渐变与轻动画。
+- 新增后端实时推力速度（`orbitVelocity`）与共振连击秒数（`orbitResonanceSec`），前端加入 6 格节奏推力条、10 秒共振充能条、可点击 6 阶图鉴与预计抵达时间。
+- 主界面新增「心流游伴」标签页，展示历史总里程、单轮最远纪录并提供闲置按键节律试打沙盒；同步打通置底数据卡、专注浮层、设置三选切换与复盘勋章展示。
+
+## 1.6.1
+
+- 修复开始休息后整个系统界面卡顿问题：桌面端在 `rest` 视图下卸载底层 `.wallpaper` 并关闭 `.desktop-frame` 大面积 `backdrop-filter`，将 `.rest-aurora` / `.rest-orb__halo` 高斯模糊替换为平滑径向渐变并移除 SVG `drop-shadow` 与连续线性插值过渡。
+- 补齐 `settings.lowPower` 全应用低功耗链路并修复 `.timer-ring.is-low-power` 选择器优先级问题。
+- 休息模式后端 `start_ticker` 仅在跨秒或暂停状态变更时广播 `focus:state`，桌面置底卡在非专注态跳过无效重渲染。
+
 ## 1.6.0
 
 - 新增本地隐私坐姿守护（纯 Rust V4L2 + `ort` ONNX Runtime 端侧 MoveNet 推理）：支持骨架定标、低头/过近/歪斜三项检测、15 秒防抖与跨窗提醒，暂停或休息即释放摄像头句柄且帧不落盘。
