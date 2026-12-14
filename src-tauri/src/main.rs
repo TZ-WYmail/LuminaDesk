@@ -620,7 +620,7 @@ fn compute_session_tag(minutes: u64, delete_rate: f64, curve: &[f64]) -> String 
 fn build_desktop_state(state: &AppState) -> DesktopState {
     let runtime = state.runtime.lock().unwrap();
     let telemetry = state.telemetry.lock().unwrap();
-    let timelapse = state.timelapse.lock().unwrap();
+    let mut timelapse = state.timelapse.lock().unwrap();
     let posture_snap = state.posture.live_snapshot();
     let snapshot = telemetry.snapshot();
     let char_estimate = (snapshot.typing_keys as f64 / 2.5).round() as u64;
@@ -1045,10 +1045,32 @@ fn should_emit_rest_tick(
     last_sec != Some(cur_sec) || last_paused != Some(cur_paused)
 }
 
+/// Returns true when the focus ticker needs to broadcast a fresh telemetry and state snapshot.
+#[allow(clippy::too_many_arguments)]
+fn should_emit_focus_tick(
+    last_sec: Option<u64>,
+    last_paused: Option<bool>,
+    last_drift: Option<bool>,
+    last_posture_alert: Option<bool>,
+    cur_sec: u64,
+    cur_paused: bool,
+    cur_drift: bool,
+    cur_posture_alert: bool,
+) -> bool {
+    last_sec != Some(cur_sec)
+        || last_paused != Some(cur_paused)
+        || last_drift != Some(cur_drift)
+        || last_posture_alert != Some(cur_posture_alert)
+}
+
 fn start_ticker(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut ticks = 0u64;
         let mut wallpaper_ticks = 0u64;
+        let mut last_focus_sec: Option<u64> = None;
+        let mut last_focus_paused: Option<bool> = None;
+        let mut last_focus_drift: Option<bool> = None;
+        let mut last_focus_posture_alert: Option<bool> = None;
         let mut last_rest_sec: Option<u64> = None;
         let mut last_rest_paused: Option<bool> = None;
         loop {
@@ -1077,6 +1099,10 @@ fn start_ticker(app: tauri::AppHandle) {
             match mode {
                 SessionMode::Idle => {
                     ticks = 0;
+                    last_focus_sec = None;
+                    last_focus_paused = None;
+                    last_focus_drift = None;
+                    last_focus_posture_alert = None;
                     last_rest_sec = None;
                     last_rest_paused = None;
                 }
@@ -1088,9 +1114,8 @@ fn start_ticker(app: tauri::AppHandle) {
                         telemetry.record_sample();
                         (telemetry.snapshot(), telemetry.check_drift())
                     };
-                    let _ = app.emit("telemetry:tick", &snapshot);
 
-                    let should_finish = {
+                    let (should_finish, drift_alert) = {
                         let mut runtime = state.runtime.lock().unwrap();
                         let scene_snapshot = runtime.config.scene.clone();
                         let step = compute_orbit_step(
@@ -1112,17 +1137,39 @@ fn start_ticker(app: tauri::AppHandle) {
                                 runtime.drift_alert = true;
                             }
                         }
-                        !runtime.config.count_up
-                            && snapshot.elapsed_sec >= runtime.config.duration_min * 60
+                        let finish = !runtime.config.count_up
+                            && snapshot.elapsed_sec >= runtime.config.duration_min * 60;
+                        (finish, runtime.drift_alert)
                     };
 
                     if should_finish {
+                        last_focus_sec = None;
+                        last_focus_paused = None;
+                        last_focus_drift = None;
+                        last_focus_posture_alert = None;
                         let _ = complete_focus_internal(&app, &state);
                         continue;
                     }
 
-                    sync_timer_height(&app, &state);
-                    emit_desktop_state(&app, &state);
+                    let posture_alert = state.posture.live_snapshot().alert;
+                    if should_emit_focus_tick(
+                        last_focus_sec,
+                        last_focus_paused,
+                        last_focus_drift,
+                        last_focus_posture_alert,
+                        snapshot.elapsed_sec,
+                        snapshot.paused,
+                        drift_alert,
+                        posture_alert,
+                    ) {
+                        last_focus_sec = Some(snapshot.elapsed_sec);
+                        last_focus_paused = Some(snapshot.paused);
+                        last_focus_drift = Some(drift_alert);
+                        last_focus_posture_alert = Some(posture_alert);
+                        let _ = app.emit("telemetry:tick", &snapshot);
+                        sync_timer_height(&app, &state);
+                        emit_desktop_state(&app, &state);
+                    }
 
                     ticks += 1;
                     if ticks % 60 == 0 {
@@ -1130,6 +1177,10 @@ fn start_ticker(app: tauri::AppHandle) {
                     }
                 }
                 SessionMode::Resting => {
+                    last_focus_sec = None;
+                    last_focus_paused = None;
+                    last_focus_drift = None;
+                    last_focus_posture_alert = None;
                     let (rest_elapsed, rest_total, rest_paused) = {
                         let runtime = state.runtime.lock().unwrap();
                         (
@@ -1640,6 +1691,7 @@ fn clear_latest_finished(app: tauri::AppHandle, state: State<AppState>) {
 #[tauri::command]
 fn notify_settings_changed(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: State<AppState>,
     settings: serde_json::Value,
 ) {
@@ -1664,7 +1716,12 @@ fn notify_settings_changed(
             state.posture.set_paused(true, low_power);
         }
     }
-    let _ = app.emit("settings:updated", settings);
+    let sender = window.label();
+    for label in ["main", "timer", "widget"] {
+        if label != sender {
+            let _ = app.emit_to(label, "settings:updated", &settings);
+        }
+    }
 }
 
 #[tauri::command]
@@ -2411,7 +2468,62 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_orbit_step, should_emit_rest_tick};
+    use super::{compute_orbit_step, should_emit_focus_tick, should_emit_rest_tick};
+
+    #[test]
+    fn focus_ticker_throttles_duplicate_subsecond_ticks_and_keeps_alerts_immediate() {
+        assert!(should_emit_focus_tick(None, None, None, None, 0, false, false, false));
+        assert!(!should_emit_focus_tick(
+            Some(0),
+            Some(false),
+            Some(false),
+            Some(false),
+            0,
+            false,
+            false,
+            false
+        ));
+        assert!(should_emit_focus_tick(
+            Some(0),
+            Some(false),
+            Some(false),
+            Some(false),
+            1,
+            false,
+            false,
+            false
+        ));
+        assert!(should_emit_focus_tick(
+            Some(1),
+            Some(false),
+            Some(false),
+            Some(false),
+            1,
+            true,
+            false,
+            false
+        ));
+        assert!(should_emit_focus_tick(
+            Some(1),
+            Some(false),
+            Some(false),
+            Some(false),
+            1,
+            false,
+            true,
+            false
+        ));
+        assert!(should_emit_focus_tick(
+            Some(1),
+            Some(false),
+            Some(false),
+            Some(false),
+            1,
+            false,
+            false,
+            true
+        ));
+    }
 
     #[test]
     fn rest_ticker_throttles_duplicate_subsecond_and_paused_ticks() {

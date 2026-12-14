@@ -1,7 +1,7 @@
 import { appVersion } from "../lib/buildInfo";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AccentId, Settings } from "../types";
-import { ACCENTS } from "../lib/data";
+import { ACCENTS, applyThemeVars } from "../lib/data";
 import { Icon } from "./icons";
 import { Toggle } from "./Toggle";
 
@@ -46,6 +46,65 @@ export function SettingsPanel({
   );
   const [updateBusy, setUpdateBusy] = useState<"check" | "install" | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [draftAppearance, setDraftAppearance] = useState({
+    glassAlpha: settings.glassAlpha,
+    blur: settings.blur,
+    radius: settings.radius,
+  });
+  const previewRafRef = useRef<number | null>(null);
+  const commitTimerRef = useRef<number | null>(null);
+  const draftRef = useRef(draftAppearance);
+
+  useEffect(() => {
+    const next = {
+      glassAlpha: settings.glassAlpha,
+      blur: settings.blur,
+      radius: settings.radius,
+    };
+    draftRef.current = next;
+    setDraftAppearance(next);
+  }, [settings.blur, settings.glassAlpha, settings.radius]);
+
+  useEffect(() => {
+    return () => {
+      if (previewRafRef.current !== null) {
+        window.cancelAnimationFrame(previewRafRef.current);
+      }
+      if (commitTimerRef.current !== null) {
+        window.clearTimeout(commitTimerRef.current);
+      }
+    };
+  }, []);
+
+  const previewAppearance = (
+    patch: Partial<{ glassAlpha: number; blur: number; radius: number }>,
+  ) => {
+    const next = { ...draftRef.current, ...patch };
+    draftRef.current = next;
+    setDraftAppearance(next);
+    if (previewRafRef.current !== null) {
+      window.cancelAnimationFrame(previewRafRef.current);
+    }
+    previewRafRef.current = window.requestAnimationFrame(() => {
+      previewRafRef.current = null;
+      applyThemeVars({ ...settings, ...draftRef.current }, adaptiveTheme);
+    });
+    if (commitTimerRef.current !== null) {
+      window.clearTimeout(commitTimerRef.current);
+    }
+    commitTimerRef.current = window.setTimeout(() => {
+      commitTimerRef.current = null;
+      onChange(draftRef.current);
+    }, 120);
+  };
+
+  const commitAppearance = () => {
+    if (commitTimerRef.current !== null) {
+      window.clearTimeout(commitTimerRef.current);
+      commitTimerRef.current = null;
+    }
+    onChange(draftRef.current);
+  };
 
   useEffect(() => {
     if (initialUpdateInfo) setUpdateInfo(initialUpdateInfo);
@@ -200,45 +259,60 @@ export function SettingsPanel({
             <label className="slider-row">
               <span>
                 玻璃浓度 / 清晰度
-                <b>{Math.round(settings.glassAlpha * 100)}%</b>
+                <b>{Math.round(draftAppearance.glassAlpha * 100)}%</b>
               </span>
               <input
                 type="range"
                 min="8"
                 max="36"
                 step="1"
-                value={Math.round(settings.glassAlpha * 100)}
+                value={Math.round(draftAppearance.glassAlpha * 100)}
                 onChange={(event) =>
-                  onChange({ glassAlpha: Number(event.target.value) / 100 })
+                  previewAppearance({
+                    glassAlpha: Number(event.target.value) / 100,
+                  })
                 }
+                onPointerUp={commitAppearance}
+                onKeyUp={commitAppearance}
+                onBlur={commitAppearance}
               />
             </label>
             <label className="slider-row">
               <span>
                 高斯模糊
-                <b>{settings.blur}px</b>
+                <b>{draftAppearance.blur}px</b>
               </span>
               <input
                 type="range"
                 min="0"
                 max="40"
                 step="1"
-                value={settings.blur}
-                onChange={(event) => onChange({ blur: Number(event.target.value) })}
+                value={draftAppearance.blur}
+                onChange={(event) =>
+                  previewAppearance({ blur: Number(event.target.value) })
+                }
+                onPointerUp={commitAppearance}
+                onKeyUp={commitAppearance}
+                onBlur={commitAppearance}
               />
             </label>
             <label className="slider-row">
               <span>
                 窗口圆角
-                <b>{settings.radius}px</b>
+                <b>{draftAppearance.radius}px</b>
               </span>
               <input
                 type="range"
                 min="16"
                 max="40"
                 step="1"
-                value={settings.radius}
-                onChange={(event) => onChange({ radius: Number(event.target.value) })}
+                value={draftAppearance.radius}
+                onChange={(event) =>
+                  previewAppearance({ radius: Number(event.target.value) })
+                }
+                onPointerUp={commitAppearance}
+                onKeyUp={commitAppearance}
+                onBlur={commitAppearance}
               />
             </label>
             <div className="accent-row">

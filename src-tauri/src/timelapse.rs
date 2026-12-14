@@ -95,8 +95,9 @@ from dbus.mainloop.glib import DBusGMainLoop
 import gi
 
 gi.require_version("Gst", "1.0")
+gi.require_version("GstVideo", "1.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GLib, Gst, GdkPixbuf  # noqa: E402
+from gi.repository import GLib, Gst, GstVideo, GdkPixbuf  # noqa: E402
 
 Gst.init(None)
 DBusGMainLoop(set_as_default=True)
@@ -105,6 +106,7 @@ WORK_DIR = sys.argv[1]
 TOKEN_PATH = sys.argv[2]
 INTERVAL = max(5, int(sys.argv[3]))
 BLACKLIST = [item.lower() for item in json.loads(sys.argv[4]) if item.strip()]
+PARENT_PID = os.getppid()
 
 STATUS_FILE = os.path.join(WORK_DIR, "status.json")
 PAUSED_FILE = os.path.join(WORK_DIR, ".paused")
@@ -112,9 +114,11 @@ STOP_FILE = os.path.join(WORK_DIR, ".stop")
 
 loop = GLib.MainLoop()
 pipeline = None
+gate = None
 sink = None
 frame_index = 0
 req_counter = 0
+capture_inflight = False
 
 
 def write_status(state, note=""):
@@ -161,19 +165,27 @@ def active_window_blacklisted():
         return False
 
 
-def capture_once():
+def save_sample(sample):
     global frame_index
-    if os.path.exists(STOP_FILE):
-        shutdown()
-        return False
-    if os.path.exists(PAUSED_FILE) or sink is None:
-        return True
-    if active_window_blacklisted():
-        write_status("recording", "检测到隐私黑名单窗口，已自动跳过本帧")
-        return True
-    pixbuf = sink.get_property("last-pixbuf")
-    if pixbuf is None:
-        return True
+    caps = sample.get_caps()
+    info = GstVideo.VideoInfo.new_from_caps(caps)
+    buf = sample.get_buffer()
+    ok, mapinfo = buf.map(Gst.MapFlags.READ)
+    if not ok:
+        return
+    try:
+        pixbuf = GdkPixbuf.Pixbuf.new_from_bytes(
+            GLib.Bytes.new(bytes(mapinfo.data)),
+            GdkPixbuf.Colorspace.RGB,
+            False,
+            8,
+            info.width,
+            info.height,
+            info.stride[0],
+        )
+    finally:
+        buf.unmap(mapinfo)
+
     frame_index += 1
     out_path = os.path.join(WORK_DIR, f"frame-{frame_index:05d}.jpg")
     tmp_path = out_path + ".tmp"
@@ -184,17 +196,65 @@ def capture_once():
     except Exception as exc:
         frame_index -= 1
         write_status("recording", f"帧写入失败: {exc}")
+
+
+def close_gate():
+    global capture_inflight
+    capture_inflight = False
+    if gate is not None:
+        try:
+            gate.set_property("drop", True)
+        except Exception:
+            pass
+
+
+def capture_once():
+    global capture_inflight
+    if os.path.exists(STOP_FILE) or os.getppid() != PARENT_PID:
+        shutdown()
+        return False
+    if os.path.exists(PAUSED_FILE) or sink is None or gate is None or capture_inflight:
+        return True
+    if active_window_blacklisted():
+        write_status("recording", "检测到隐私黑名单窗口，已自动跳过本帧")
+        return True
+
+    # Open the valve strictly long enough to grab one frame so idle CPU stays near 0%.
+    capture_inflight = True
+    attempts = [0]
+    gate.set_property("drop", False)
+
+    def poll_one():
+        if os.path.exists(STOP_FILE) or os.getppid() != PARENT_PID or sink is None:
+            close_gate()
+            shutdown()
+            return False
+        attempts[0] += 1
+        sample = sink.emit("try-pull-sample", 0)
+        if sample is not None:
+            close_gate()
+            save_sample(sample)
+            return False
+        if attempts[0] >= 25:
+            close_gate()
+            return False
+        return True
+
+    GLib.timeout_add(100, poll_one)
     return True
 
 
 def shutdown(*_args):
-    global pipeline
+    global pipeline, gate, sink
+    close_gate()
     if pipeline is not None:
         try:
             pipeline.set_state(Gst.State.NULL)
         except Exception:
             pass
         pipeline = None
+    gate = None
+    sink = None
     if loop.is_running():
         loop.quit()
 
@@ -228,7 +288,7 @@ session_handle = None
 
 
 def on_start_response(response, results):
-    global pipeline, sink
+    global pipeline, gate, sink
     if int(response) != 0:
         write_status("denied", "桌面共享未授权，本次未录制延时摄影")
         shutdown()
@@ -250,10 +310,13 @@ def on_start_response(response, results):
     fd = fd_obj.take()
     desc = (
         f"pipewiresrc fd={fd} path={node_id} do-timestamp=true ! "
-        "videoconvert ! videoscale ! video/x-raw,width=1280 ! "
-        "gdkpixbufsink name=sink post-messages=false"
+        "valve name=gate drop=true ! "
+        "videoscale ! video/x-raw,width=1280,pixel-aspect-ratio=1/1 ! "
+        "videoconvert ! video/x-raw,format=RGB ! "
+        "appsink name=sink max-buffers=1 drop=true sync=false emit-signals=false"
     )
     pipeline = Gst.parse_launch(desc)
+    gate = pipeline.get_by_name("gate")
     sink = pipeline.get_by_name("sink")
     pipeline.set_state(Gst.State.PLAYING)
     write_status("recording", "")
@@ -288,7 +351,7 @@ def on_create_response(response, results):
         "handle_token": tok,
         "types": dbus.UInt32(1),
         "multiple": dbus.Boolean(False),
-        "cursor_mode": dbus.UInt32(2),
+        "cursor_mode": dbus.UInt32(1),
         "persist_mode": dbus.UInt32(2),
     }
     if os.path.exists(TOKEN_PATH):
@@ -314,7 +377,12 @@ screencast.CreateSession(
     )
 )
 
-GLib.timeout_add_seconds(1, lambda: (shutdown() if os.path.exists(STOP_FILE) else None) or True)
+GLib.timeout_add_seconds(
+    1,
+    lambda: (shutdown(), False)[1]
+    if (os.path.exists(STOP_FILE) or os.getppid() != PARENT_PID)
+    else True,
+)
 try:
     loop.run()
 finally:
@@ -328,6 +396,7 @@ struct ActiveCapture {
     paused: bool,
     child: Option<Child>,
     x11_stop: Option<Arc<AtomicBool>>,
+    cached_frames: (std::time::Instant, u64),
 }
 
 pub struct TimelapseManager {
@@ -376,6 +445,19 @@ impl TimelapseManager {
         if fs::create_dir_all(&base_dir).is_err() {
             return;
         }
+        // Signal any orphaned work-* capture workers from prior runs to stop cleanly.
+        if let Ok(entries) = fs::read_dir(&base_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("work-"))
+                {
+                    let _ = fs::write(p.join(".stop"), b"1");
+                }
+            }
+        }
         let work_dir = base_dir.join(format!("work-{}", now_ms()));
         if fs::create_dir_all(&work_dir).is_err() {
             return;
@@ -411,6 +493,7 @@ impl TimelapseManager {
                         paused: false,
                         child: Some(child),
                         x11_stop: None,
+                        cached_frames: (std::time::Instant::now(), 0),
                     });
                     return;
                 }
@@ -466,6 +549,7 @@ impl TimelapseManager {
             paused: false,
             child: None,
             x11_stop: Some(stop_flag),
+            cached_frames: (std::time::Instant::now(), 0),
         });
     }
 
@@ -482,11 +566,14 @@ impl TimelapseManager {
         }
     }
 
-    pub fn live_frame_count(&self) -> u64 {
-        self.active
-            .as_ref()
-            .map(|a| count_frames(&a.work_dir))
-            .unwrap_or(0)
+    pub fn live_frame_count(&mut self) -> u64 {
+        let Some(active) = self.active.as_mut() else {
+            return 0;
+        };
+        if active.cached_frames.0.elapsed() >= Duration::from_secs(5) {
+            active.cached_frames = (std::time::Instant::now(), count_frames(&active.work_dir));
+        }
+        active.cached_frames.1
     }
 
     pub fn status(&self, data_dir: &Path) -> TimelapseStatus {

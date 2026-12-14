@@ -838,7 +838,10 @@ export default function App() {
           onOpenQa={() => setQaOpen(true)}
         />
       )}
-      {!(desktopShell && (view === "dashboard" || view === "rest")) && (
+      {!(
+        desktopShell &&
+        (view === "dashboard" || view === "rest" || view === "focus")
+      ) && (
         <>
           <div className="wallpaper" aria-hidden="true">
             <span className="wallpaper__glow wallpaper__glow--one" />

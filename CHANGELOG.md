@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.6.6
+
+- 重构 Wayland 延时摄影抓帧管道（`src-tauri/src/timelapse.rs`）：使用 `valve name=gate drop=true` 与 `appsink max-buffers=1 drop=true` 按需抓单帧，先 `videoscale`（1280 宽、保持 `1:1` 像素纵横比）再 `videoconvert` 输出 RGB，空闲时不再持续软转码全分辨率帧。
+- 将 ScreenCast `cursor_mode` 调整为 `1`（Hidden），避免光标移动触发推帧；新增 `PARENT_PID` 父进程存活检测（抓帧、轮询与 1 秒看门狗）及启动时清理旧 `work-*` 目录的 `.stop` 逻辑，防止遗留孤儿进程。
+- `TimelapseManager::live_frame_count` 增加 5 秒缓存避免高频目录扫描；专注模式 `start_ticker` 新增 `should_emit_focus_tick`，在保留 500ms `compute_orbit_step` 的同时将 `telemetry:tick`、`sync_timer_height` 与 `focus:state` 广播节流至 1Hz（暂停、漂移与坐姿告警仍即时推送），并补齐单元测试。
+- 桌面端 `focus` 视图卸载并隐藏 `.wallpaper` / `.wallpaper-grain`，关闭 `.app.is-desktop.app--focus` 内部嵌套的 `backdrop-filter`，保留外层主框与悬浮卡片响应外观滑块配置。
+
+## 1.6.5
+
+- 修复外观滑块失效问题：移除 `is-low-power` 下强行覆盖 `.desktop-frame`、`.tw-card`、`.dw-card` 的 `backdrop-filter: none` 与不透明背景规则。
+- 优化「外观与隐私」设置面板流畅度：移除 `.overlay-scrim` 与 `.settings-panel.glass-strong` 叠加模糊，在 `SettingsPanel.tsx` 中加入 `draftAppearance`、`requestAnimationFrame` 即时预览与 120ms 防抖提交。
+- `notify_settings_changed` 改为按窗口标签 `emit_to` 仅通知非发送方窗口，避免设置页自我回弹重渲染。
+- 主操作按钮（开始专注 / 主按钮）背景渐变改为跟随 `var(--accent)` 与 `var(--accent-rgb)`，并统一放大设置面板偏小字号。
+
 ## 1.6.4
 
 - 修复 CI 环境缺失 `ffmpeg` 以及 `release.yml` 在 `cargo test` 前未先构建 `app/dist` 的问题，并在 `check.yml` 补齐 `cargo test --locked`。
