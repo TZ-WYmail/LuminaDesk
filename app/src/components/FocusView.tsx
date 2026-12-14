@@ -650,9 +650,11 @@ export function FocusView({
                   ? "未下载模型"
                   : externalState?.postureStatus === "uncalibrated"
                     ? "待坐直定标"
-                    : postureWatch
-                      ? "姿态轻微偏移"
-                      : "坐姿良好"}
+                    : externalState?.postureStatus === "no_camera"
+                      ? "摄像头异常"
+                      : postureWatch
+                        ? "姿态轻微偏移"
+                        : "坐姿良好"}
             </span>
           )}
         </div>

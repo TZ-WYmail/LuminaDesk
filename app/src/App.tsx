@@ -226,6 +226,12 @@ export default function App() {
   const isCompact =
     desktopShell && !desktopWidget && view === "focus" && settings.compactFocus;
 
+  const handlePostureChanged = useCallback(
+    () => setPostureRevision((prev) => prev + 1),
+    [],
+  );
+  const handleClosePosture = useCallback(() => setPostureOpen(false), []);
+
   const showToast = useCallback((message: string) => {
     setToast({ id: Date.now(), message });
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
@@ -1041,8 +1047,8 @@ export default function App() {
 
       {postureOpen && (
         <PostureCalibrationModal
-          onClose={() => setPostureOpen(false)}
-          onChanged={() => setPostureRevision((prev) => prev + 1)}
+          onClose={handleClosePosture}
+          onChanged={handlePostureChanged}
           onToast={showToast}
         />
       )}

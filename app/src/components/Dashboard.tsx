@@ -122,7 +122,23 @@ export function Dashboard({
   const [selectedDay, setSelectedDay] = useState<DayRecord | null>(null);
   const [timelapseSession, setTimelapseSession] = useState<Session | null>(null);
   const [tlInterval, setTlInterval] = useState<number>(30);
-  const [postureReady, setPostureReady] = useState<boolean>(false);
+  const [postureStatus, setPostureStatus] = useState<PostureRuntimeStatus | null>(
+    null,
+  );
+  const postureReady = Boolean(
+    postureStatus?.hasBaseline &&
+      postureStatus?.modelReady &&
+      postureStatus?.runtimeReady,
+  );
+  const postureChipLabel = !postureStatus
+    ? "待准备模型"
+    : !postureStatus.runtimeReady || !postureStatus.modelReady
+      ? "待准备模型"
+      : !postureStatus.cameraDevice
+        ? "未检测到摄像头"
+        : !postureStatus.hasBaseline
+          ? "待坐直定标"
+          : "已定标 · 重校";
 
   const today = days[days.length - 1];
   const totals = totalsForDay(today);
@@ -145,7 +161,7 @@ export function Dashboard({
     window.luminaDesktop
       ?.getPostureStatus?.()
       .then((st) => {
-        setPostureReady(Boolean(st?.hasBaseline && st?.modelReady && st?.runtimeReady));
+        setPostureStatus(st ?? null);
       })
       .catch(() => undefined);
   }, [postureRevision]);
@@ -674,11 +690,13 @@ export function Dashboard({
                             ? "未下载模型"
                             : desktopState.postureStatus === "uncalibrated"
                               ? "待坐直定标"
-                              : desktopState.postureStatus === "paused"
-                                ? "已暂停"
-                                : desktopState.postureStatus === "away"
-                                  ? "离座待机"
-                                  : "监测中"}
+                              : desktopState.postureStatus === "no_camera"
+                                ? "摄像头异常"
+                                : desktopState.postureStatus === "paused"
+                                  ? "已暂停"
+                                  : desktopState.postureStatus === "away"
+                                    ? "离座待机"
+                                    : "监测中"}
                     </b>
                   </div>
                 )}
@@ -930,7 +948,7 @@ export function Dashboard({
                           onClick={onOpenPostureCalib}
                           title="校准标准坐姿与准备本地 ONNX 模型"
                         >
-                          {postureReady ? "已定标 · 重校" : "待校准模型"}
+                          {postureChipLabel}
                         </button>
                       ) : (
                         "端侧推理"

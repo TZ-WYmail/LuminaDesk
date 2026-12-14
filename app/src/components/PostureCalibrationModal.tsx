@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "./icons";
 
 const SKELETON_EDGES: Array<[number, number]> = [
@@ -13,6 +13,13 @@ const SKELETON_EDGES: Array<[number, number]> = [
   [8, 10],
 ];
 
+const PREVIEW_DURATION_SEC = 60;
+
+function formatPct(score: number | undefined): string {
+  if (score == null || Number.isNaN(score)) return "--";
+  return `${Math.round(Math.max(0, Math.min(1, score)) * 100)}%`;
+}
+
 export function PostureCalibrationModal({
   onClose,
   onChanged,
@@ -24,35 +31,121 @@ export function PostureCalibrationModal({
 }) {
   const [status, setStatus] = useState<PostureRuntimeStatus | null>(null);
   const [sample, setSample] = useState<PosturePoseSample | null>(null);
-  const [busy, setBusy] = useState<"model" | "probe" | "calibrate" | "clear" | null>(null);
+  const [previewFrame, setPreviewFrame] = useState<string | null>(null);
+  const [frameAspect, setFrameAspect] = useState<string>("4 / 3");
+  const [previewActive, setPreviewActive] = useState(false);
+  const [previewRemaining, setPreviewRemaining] = useState(0);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [busy, setBusy] = useState<"model" | "preview" | "calibrate" | "clear" | null>(
+    null,
+  );
   const [error, setError] = useState<string | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
 
-  const refresh = useCallback(async () => {
-    const api = window.luminaDesktop;
-    if (!api?.getPostureStatus) return;
-    try {
-      const next = await api.getPostureStatus();
-      setStatus(next);
-      onChanged?.(next);
-    } catch (err) {
-      setError(String(err));
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
     }
-  }, [onChanged]);
+  }, []);
+
+  const stopPreview = useCallback(async () => {
+    stopPolling();
+    setPreviewActive(false);
+    setPreviewRemaining(0);
+    setCameraOpen(false);
+    setPreviewFrame(null);
+    try {
+      await window.luminaDesktop?.stopPosturePreview?.();
+    } catch {
+      // Ignore cleanup errors on close
+    }
+  }, [stopPolling]);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    let cancelled = false;
+    const api = window.luminaDesktop;
+    if (api?.getPostureStatus) {
+      void api
+        .getPostureStatus()
+        .then((next) => {
+          if (!cancelled) {
+            setStatus(next);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setError(String(err));
+          }
+        });
+    }
+    return () => {
+      cancelled = true;
+      stopPolling();
+      void window.luminaDesktop?.stopPosturePreview?.().catch(() => undefined);
+    };
+  }, [stopPolling]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopImmediatePropagation();
+        void stopPreview();
         onClose();
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
+  }, [onClose, stopPreview]);
+
+  useEffect(() => {
+    if (!previewActive) {
+      stopPolling();
+      return;
+    }
+    const api = window.luminaDesktop;
+    if (!api?.getPosturePreview) return;
+
+    const tick = async () => {
+      try {
+        const snap = await api.getPosturePreview?.();
+        if (!snap) return;
+        setPreviewActive(snap.active);
+        setPreviewRemaining(snap.remainingSec);
+        setCameraOpen(snap.cameraOpen);
+        if (snap.sample) {
+          setSample(snap.sample);
+        }
+        if (snap.active && snap.frameDataUrl) {
+          setPreviewFrame(snap.frameDataUrl);
+        } else if (!snap.active) {
+          setPreviewFrame(null);
+        }
+        if (snap.lastError) {
+          setError(snap.lastError);
+        }
+        if (!snap.active) {
+          stopPolling();
+        }
+      } catch (err) {
+        setError(String(err));
+        setPreviewActive(false);
+        setCameraOpen(false);
+        stopPolling();
+      }
+    };
+
+    void tick();
+    pollTimerRef.current = window.setInterval(() => {
+      void tick();
+    }, 420);
+    return stopPolling;
+  }, [previewActive, stopPolling]);
+
+  const handleClose = () => {
+    void stopPreview();
+    onClose();
+  };
 
   const handleDownloadModel = async () => {
     const api = window.luminaDesktop;
@@ -71,16 +164,24 @@ export function PostureCalibrationModal({
     }
   };
 
-  const handleProbe = async () => {
+  const handleTogglePreview = async () => {
     const api = window.luminaDesktop;
-    if (!api?.probePosturePose) return;
-    setBusy("probe");
+    if (previewActive) {
+      await stopPreview();
+      return;
+    }
+    if (!api?.startPosturePreview) return;
+    setBusy("preview");
     setError(null);
     try {
-      const next = await api.probePosturePose();
-      setSample(next);
+      const snap = await api.startPosturePreview(PREVIEW_DURATION_SEC);
+      setPreviewActive(snap.active);
+      setPreviewRemaining(snap.remainingSec);
+      setCameraOpen(snap.cameraOpen);
+      if (snap.sample) setSample(snap.sample);
     } catch (err) {
       setError(String(err));
+      setPreviewActive(false);
     } finally {
       setBusy(null);
     }
@@ -89,14 +190,20 @@ export function PostureCalibrationModal({
   const handleCalibrate = async () => {
     const api = window.luminaDesktop;
     if (!api?.calibratePostureBaseline) return;
+    stopPolling();
+    setPreviewActive(false);
+    setPreviewRemaining(0);
+    setCameraOpen(false);
+    setPreviewFrame(null);
     setBusy("calibrate");
     setError(null);
     try {
       const next = await api.calibratePostureBaseline();
       setStatus(next);
       onChanged?.(next);
-      const probed = await api.probePosturePose?.();
-      if (probed) setSample(probed);
+      if (next.lastSample) {
+        setSample(next.lastSample);
+      }
       onToast("标准坐姿基准已保存（仅存关键点数值，零画面落盘）");
     } catch (err) {
       setError(String(err));
@@ -123,11 +230,17 @@ export function PostureCalibrationModal({
     }
   };
 
-  const readyToRun = Boolean(status?.modelReady && status?.runtimeReady && status?.cameraDevice);
+  const readyToRun = Boolean(
+    status?.modelReady && status?.runtimeReady && status?.cameraDevice,
+  );
   const keypoints = sample?.keypoints ?? [];
+  const faceScore = sample?.faceScore ?? 0;
+  const shoulderScore = sample?.shoulderScore ?? 0;
+  const lumaAvg = sample?.lumaAvg;
+  const readyForCalib = Boolean(sample?.detected && (lumaAvg == null || lumaAvg >= 18));
 
   return (
-    <div className="overlay-scrim" onMouseDown={onClose}>
+    <div className="overlay-scrim" onMouseDown={handleClose}>
       <div
         className="posture-modal glass-strong"
         role="dialog"
@@ -140,7 +253,12 @@ export function PostureCalibrationModal({
             <span className="eyebrow">POSTURE GUARD · ONNX RUNTIME</span>
             <h2>端侧坐姿估计校准</h2>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={handleClose}
+            aria-label="关闭"
+          >
             <Icon name="close" size={16} />
           </button>
         </header>
@@ -149,7 +267,7 @@ export function PostureCalibrationModal({
           <div className="posture-privacy-banner">
             <Icon name="shield" size={14} />
             <span>
-              严格隐私红线：视频帧只在 Rust 内存里提取 17 个骨架节点后即刻销毁；暂停、休息或关闭时 1 秒内熄灯释放摄像头。
+              隐私保护：仅在你手动开启「实时预览」时，画面才会于本机内存实时渲染（不落盘、不上传，60 秒自动熄灯）；正式专注监测期间只提取 17 个骨架节点，原始帧即刻销毁。
             </span>
           </div>
 
@@ -197,89 +315,206 @@ export function PostureCalibrationModal({
             </div>
           ) : (
             <div className="posture-canvas-wrap">
-              <div className="posture-skeleton-box">
-                <svg viewBox="0 0 240 176" aria-label="骨架关键点示意图">
-                  <rect
-                    x="18"
-                    y="12"
-                    width="204"
-                    height="152"
-                    rx="10"
-                    fill="none"
-                    stroke="rgba(255,255,255,0.08)"
-                    strokeDasharray="4 4"
-                  />
-                  {keypoints.length >= 11 ? (
-                    <>
-                      {SKELETON_EDGES.map(([a, b], idx) => {
-                        const ka = keypoints[a];
-                        const kb = keypoints[b];
-                        if (!ka || !kb || ka[2] < 0.2 || kb[2] < 0.2) return null;
-                        // Mirror X cleanly so the skeleton feels natural like a mirror
-                        const x1 = (1 - ka[1]) * 240;
-                        const y1 = ka[0] * 176;
-                        const x2 = (1 - kb[1]) * 240;
-                        const y2 = kb[0] * 176;
-                        return (
-                          <line
-                            key={idx}
-                            x1={x1}
-                            y1={y1}
-                            x2={x2}
-                            y2={y2}
-                            stroke="var(--accent)"
-                            strokeWidth="2.2"
-                            strokeLinecap="round"
-                            strokeOpacity="0.82"
-                          />
-                        );
-                      })}
-                      {keypoints.slice(0, 11).map((kp, idx) => {
-                        if (kp[2] < 0.2) return null;
-                        return (
-                          <circle
-                            key={idx}
-                            cx={(1 - kp[1]) * 240}
-                            cy={kp[0] * 176}
-                            r={idx === 0 ? 4.2 : 3.1}
-                            fill={idx <= 4 ? "#f3ce93" : "#9fe8f2"}
-                          />
-                        );
-                      })}
-                    </>
-                  ) : (
-                    <text
-                      x="120"
-                      y="92"
-                      textAnchor="middle"
-                      fill="rgba(255,255,255,0.42)"
-                      fontSize="11.5"
-                    >
-                      仅显示骨架点，点击下方按钮检测或定标
-                    </text>
+              <div className={`posture-skeleton-box ${previewActive ? "is-live" : ""}`}>
+                <div className="posture-stage-bar">
+                  <span
+                    className={`posture-live-badge ${
+                      previewActive
+                        ? readyForCalib
+                          ? "is-ready"
+                          : "is-live"
+                        : ""
+                    }`}
+                  >
+                    <i />
+                    {previewActive
+                      ? cameraOpen
+                        ? readyForCalib
+                          ? `实时预览 · 已入镜 (${previewRemaining}s)`
+                          : `实时预览 · 调整入镜 (${previewRemaining}s)`
+                        : "正在开启摄像头…"
+                      : busy === "calibrate"
+                        ? "正在连续采样定标…"
+                        : sample
+                          ? "上次采样结果（摄像头已关闭）"
+                          : "预览未开启（摄像头已关闭）"}
+                  </span>
+                  {lumaAvg != null && (
+                    <span className="posture-stage-luma">
+                      亮度 {Math.round(lumaAvg)}
+                    </span>
                   )}
-                </svg>
+                </div>
+
+                <div
+                  className="posture-stage-viewport"
+                  style={{ aspectRatio: frameAspect }}
+                >
+                  {previewFrame && (
+                    <img
+                      src={previewFrame}
+                      alt="摄像头实时预览（仅本机内存渲染）"
+                      className="posture-video-feed"
+                      onLoad={(e) => {
+                        const img = e.currentTarget;
+                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                          setFrameAspect(`${img.naturalWidth} / ${img.naturalHeight}`);
+                        }
+                      }}
+                    />
+                  )}
+                  <svg
+                    viewBox="0 0 320 240"
+                    preserveAspectRatio="none"
+                    aria-label="骨架关键点实时预览"
+                    className="posture-skeleton-svg"
+                  >
+                    <rect
+                      x="12"
+                      y="10"
+                      width="296"
+                      height="220"
+                      rx="14"
+                      fill="none"
+                      stroke="rgba(255,255,255,0.16)"
+                      strokeDasharray="5 5"
+                    />
+                    {/* Framing guide for face and shoulders */}
+                    <ellipse
+                      cx="160"
+                      cy="88"
+                      rx="36"
+                      ry="44"
+                      fill="none"
+                      stroke={
+                        readyForCalib
+                          ? "rgba(159,227,192,0.55)"
+                          : "rgba(255,255,255,0.28)"
+                      }
+                      strokeWidth="1.5"
+                      strokeDasharray="4 4"
+                    />
+                    <path
+                      d="M 88 192 Q 160 150 232 192"
+                      fill="none"
+                      stroke={
+                        shoulderScore >= 0.2
+                          ? "rgba(159,227,192,0.55)"
+                          : "rgba(255,255,255,0.28)"
+                      }
+                      strokeWidth="1.5"
+                      strokeDasharray="4 4"
+                    />
+                    {keypoints.length >= 11 && sample?.detected ? (
+                      <>
+                        {SKELETON_EDGES.map(([a, b], idx) => {
+                          const ka = keypoints[a];
+                          const kb = keypoints[b];
+                          if (!ka || !kb || ka[2] < 0.18 || kb[2] < 0.18) return null;
+                          // Mirror X cleanly so the skeleton matches the mirrored camera feed
+                          const x1 = (1 - ka[1]) * 320;
+                          const y1 = ka[0] * 240;
+                          const x2 = (1 - kb[1]) * 320;
+                          const y2 = kb[0] * 240;
+                          return (
+                            <line
+                              key={idx}
+                              x1={x1}
+                              y1={y1}
+                              x2={x2}
+                              y2={y2}
+                              stroke="var(--accent)"
+                              strokeWidth="3"
+                              strokeLinecap="round"
+                              strokeOpacity="0.92"
+                            />
+                          );
+                        })}
+                        {keypoints.slice(0, 11).map((kp, idx) => {
+                          if (kp[2] < 0.18) return null;
+                          return (
+                            <circle
+                              key={idx}
+                              cx={(1 - kp[1]) * 320}
+                              cy={kp[0] * 240}
+                              r={idx === 0 ? 5.2 : 3.8}
+                              fill={idx <= 4 ? "#f3ce93" : "#9fe8f2"}
+                            />
+                          );
+                        })}
+                      </>
+                    ) : !previewFrame ? (
+                      <text
+                        x="160"
+                        y="214"
+                        textAnchor="middle"
+                        fill="rgba(255,255,255,0.52)"
+                        fontSize="12"
+                      >
+                        {previewActive
+                          ? "正在等待摄像头画面…"
+                          : "点击「开启实时预览」实时查看摄像头画面与骨架"}
+                      </text>
+                    ) : null}
+                  </svg>
+                </div>
               </div>
+
+              <div className="posture-metrics">
+                <div className="posture-metric">
+                  <div>
+                    <span>眼鼻置信度</span>
+                    <b>{formatPct(sample ? faceScore : undefined)}</b>
+                  </div>
+                  <div className="posture-meter">
+                    <i
+                      className={faceScore >= 0.25 ? "is-ok" : "is-warn"}
+                      style={{ width: `${Math.min(100, Math.round(faceScore * 100))}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="posture-metric">
+                  <div>
+                    <span>双肩置信度</span>
+                    <b>{formatPct(sample ? shoulderScore : undefined)}</b>
+                  </div>
+                  <div className="posture-meter">
+                    <i
+                      className={shoulderScore >= 0.2 ? "is-ok" : "is-warn"}
+                      style={{
+                        width: `${Math.min(100, Math.round(shoulderScore * 100))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+
               <div className="posture-sample-note">
                 {sample ? (
-                  <span className={sample.issue ? "is-issue" : "is-good"}>
+                  <span
+                    className={
+                      sample.issue || !sample.detected ? "is-issue" : "is-good"
+                    }
+                  >
                     {sample.issue ?? sample.message ?? "姿态检测正常"}
                   </span>
                 ) : status?.baseline ? (
                   <span>
-                    已锁定标准坐姿基线 · 眼宽参考 {(status.baseline.eyeDist * 100).toFixed(1)}%
+                    已锁定标准坐姿基线 · 眼宽参考{" "}
+                    {(status.baseline.eyeDist * 100).toFixed(1)}% · 肩倾角{" "}
+                    {status.baseline.shoulderTiltDeg.toFixed(1)}°
                   </span>
                 ) : (
-                  <span>请以平时舒适、端正的坐姿面向屏幕，点击「坐直定标」记录基线。</span>
+                  <span>
+                    建议先点击「开启实时预览」调整好镜头与光线，再点击「开始坐直定标」。
+                  </span>
                 )}
               </div>
             </div>
           )}
 
           {(error || status?.lastError) && (
-            <div className="posture-error">
-              {error || status?.lastError}
-            </div>
+            <div className="posture-error">{error || status?.lastError}</div>
           )}
 
           <div className="posture-modal__actions">
@@ -287,12 +522,16 @@ export function PostureCalibrationModal({
               <>
                 <button
                   type="button"
-                  className="ghost-btn"
+                  className={`ghost-btn ${previewActive ? "is-active-preview" : ""}`}
                   disabled={busy !== null}
-                  onClick={() => void handleProbe()}
+                  onClick={() => void handleTogglePreview()}
                 >
-                  <Icon name="camera" size={14} />
-                  {busy === "probe" ? "采样中…" : "测试一帧骨架"}
+                  <Icon name={previewActive ? "stop" : "camera"} size={14} />
+                  {busy === "preview"
+                    ? "启动预览中…"
+                    : previewActive
+                      ? "停止预览"
+                      : "开启实时预览"}
                 </button>
                 <button
                   type="button"

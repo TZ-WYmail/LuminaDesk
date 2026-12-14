@@ -1,5 +1,25 @@
 # 更新记录
 
+## 1.6.10
+
+- 坐姿校准实时预览新增本机内存镜像画面渲染：复用 `timelapse::base64_encode` 新增 `encode_rgb_bmp_data_url`（上限 `320px` 宽、top-down 24 位 BMP，零新增依赖），仅在手动开启「实时预览」的 60 秒窗口内输出 `frameDataUrl`，停止/定标/关闭/超时/退出即刻清空内存。
+- `PostureCalibrationModal.tsx` 在骨架 `<svg>` 下方叠加镜像 `<img />` 并动态匹配宽高比，同步更新隐私提示文案与 BMP 单元测试。
+
+## 1.6.9
+
+- 修复 `PostureCalibrationModal.tsx` 与 `App.tsx` 之间因内联 `onChanged` 回调触发 `useEffect` 无限重渲染循环的问题（导致实时预览刚开启即被 cleanup 关闭并拉高 `WebKitWebProcess` CPU 至 35%）；初始化状态读取改为仅挂载时执行一次，并用 `useCallback` 稳定回调引用。
+
+## 1.6.8
+
+- 坐姿测试界面从单帧闪烁升级为可持续「开启实时预览 / 停止预览」模式：复用 `worker_loop` 单摄像头句柄与单线程 `OrtPoseSession`，以约 2.5 fps（`380ms` 间隔）持续推理，强制 60 秒自动超时熄灯。
+- 新增 `average_luma` 与 `build_pose_sample`，提供眼鼻置信度、双肩置信度、平均亮度与中文入镜提示；校准弹窗增加头肩虚线引导框、倒计时徽章与置信度进度条，并补充单元测试。
+
+## 1.6.7
+
+- 修复 Wayland 延时摄影管道：移除 `GdkPixbuf` / `GstVideo` 依赖以绕开 Ubuntu `glycin 2.1.5` 不支持 `Rgba8` 编码 JPEG 的问题，改用 GStreamer 原生 `jpegenc quality=82` 与 `async=false`（解决 `valve` 关闭期间卡在 `PAUSED` 的问题）；增加启动依赖检测、`bus` 错误监听、`capture.log` 错误落盘、失效 `restore_token` 清理重试及 `child.try_wait()` 状态检查，并在设置页显示 `statusNote`。
+- 伸张主界面右侧专注配置栏：桌面端右列调整为 `clamp(376px, 35%, 440px)`，`.setup` 改为纵向拉伸均匀排布，放大预设、微调条、场景卡片、开关行与开始按钮间距。
+- 加固坐姿摄像头与资源控制：扫描 `/dev/video0..9` 全部采集设备，优先 `YUYV` 失败自动回退 `MJPG`，使用 3 个 mmap 缓冲与 `2000ms` 超时；增加 `CalibrationGuard` 与共享 `OrtPoseSession` 互斥，补齐 `with_parallel_execution(false)` 与 `with_inter_threads(1)`，空闲时立即释放模型内存；`calibrate_and_save` 直接返回 `lastSample`，修正主界面与专注页状态文案。
+
 ## 1.6.6
 
 - 重构 Wayland 延时摄影抓帧管道（`src-tauri/src/timelapse.rs`）：使用 `valve name=gate drop=true` 与 `appsink max-buffers=1 drop=true` 按需抓单帧，先 `videoscale`（1280 宽、保持 `1:1` 像素纵横比）再 `videoconvert` 输出 RGB，空闲时不再持续软转码全分辨率帧。

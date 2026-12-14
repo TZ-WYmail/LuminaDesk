@@ -136,6 +136,12 @@ export function installTauriBridge() {
     getPostureStatus: () => invoke("get_posture_status") as Promise<PostureRuntimeStatus>,
     downloadPostureModel: () => invoke("download_posture_model") as Promise<PostureRuntimeStatus>,
     probePosturePose: () => invoke("probe_posture_pose") as Promise<PosturePoseSample>,
+    startPosturePreview: (durationSecs) =>
+      invoke("start_posture_preview", { durationSecs }) as Promise<PosturePreviewSnapshot>,
+    stopPosturePreview: () =>
+      invoke("stop_posture_preview") as Promise<PosturePreviewSnapshot>,
+    getPosturePreview: () =>
+      invoke("get_posture_preview") as Promise<PosturePreviewSnapshot>,
     calibratePostureBaseline: () =>
       invoke("calibrate_posture_baseline") as Promise<PostureRuntimeStatus>,
     clearPostureBaseline: () =>

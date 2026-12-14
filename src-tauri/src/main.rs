@@ -2187,6 +2187,24 @@ async fn probe_posture_pose(app: tauri::AppHandle) -> Result<posture::PosturePos
 }
 
 #[tauri::command]
+fn start_posture_preview(
+    state: State<AppState>,
+    duration_secs: Option<u64>,
+) -> Result<posture::PosturePreviewSnapshot, String> {
+    state.posture.start_preview(duration_secs.unwrap_or(60))
+}
+
+#[tauri::command]
+fn stop_posture_preview(state: State<AppState>) -> posture::PosturePreviewSnapshot {
+    state.posture.stop_preview()
+}
+
+#[tauri::command]
+fn get_posture_preview(state: State<AppState>) -> posture::PosturePreviewSnapshot {
+    state.posture.preview_snapshot()
+}
+
+#[tauri::command]
 async fn calibrate_posture_baseline(app: tauri::AppHandle) -> Result<posture::PostureRuntimeStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -2425,6 +2443,9 @@ fn main() {
             get_posture_status,
             download_posture_model,
             probe_posture_pose,
+            start_posture_preview,
+            stop_posture_preview,
+            get_posture_preview,
             calibrate_posture_baseline,
             clear_posture_baseline,
             set_timer_expanded,

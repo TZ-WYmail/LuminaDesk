@@ -550,6 +550,11 @@ export function SettingsPanel({
                 label="专注桌面延时摄影"
               />
             </div>
+            {tlStatus?.statusNote && (
+              <p className="settings-note settings-status-note">
+                延时摄影状态：{tlStatus.statusNote}
+              </p>
+            )}
             <div className="settings-toggle-row">
               <div>
                 <b>捕捉采样间隔</b>

@@ -56,6 +56,9 @@ declare global {
       getPostureStatus?: () => Promise<PostureRuntimeStatus>;
       downloadPostureModel?: () => Promise<PostureRuntimeStatus>;
       probePosturePose?: () => Promise<PosturePoseSample>;
+      startPosturePreview?: (durationSecs?: number) => Promise<PosturePreviewSnapshot>;
+      stopPosturePreview?: () => Promise<PosturePreviewSnapshot>;
+      getPosturePreview?: () => Promise<PosturePreviewSnapshot>;
       calibratePostureBaseline?: () => Promise<PostureRuntimeStatus>;
       clearPostureBaseline?: () => Promise<PostureRuntimeStatus>;
       checkAppUpdate?: () => Promise<AppUpdateInfo>;
@@ -134,14 +137,27 @@ declare global {
     cameraDevice?: string | null;
     lastError?: string | null;
     liveStatus: string;
+    lastSample?: PosturePoseSample | null;
   }
 
   interface PosturePoseSample {
     ok: boolean;
     detected: boolean;
     keypoints: Array<[number, number, number]>; // [y, x, confidence] normalized 0..1
+    faceScore?: number;
+    shoulderScore?: number;
+    lumaAvg?: number;
     issue?: string | null;
     message?: string | null;
+  }
+
+  interface PosturePreviewSnapshot {
+    active: boolean;
+    remainingSec: number;
+    cameraOpen: boolean;
+    sample?: PosturePoseSample | null;
+    frameDataUrl?: string | null;
+    lastError?: string | null;
   }
 
   interface AppUpdateInfo {

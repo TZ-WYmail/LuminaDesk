@@ -88,19 +88,7 @@ import os
 import signal
 import subprocess
 import sys
-import time
-
-import dbus
-from dbus.mainloop.glib import DBusGMainLoop
-import gi
-
-gi.require_version("Gst", "1.0")
-gi.require_version("GstVideo", "1.0")
-gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GLib, Gst, GstVideo, GdkPixbuf  # noqa: E402
-
-Gst.init(None)
-DBusGMainLoop(set_as_default=True)
+import traceback
 
 WORK_DIR = sys.argv[1]
 TOKEN_PATH = sys.argv[2]
@@ -112,13 +100,19 @@ STATUS_FILE = os.path.join(WORK_DIR, "status.json")
 PAUSED_FILE = os.path.join(WORK_DIR, ".paused")
 STOP_FILE = os.path.join(WORK_DIR, ".stop")
 
-loop = GLib.MainLoop()
-pipeline = None
-gate = None
-sink = None
 frame_index = 0
 req_counter = 0
 capture_inflight = False
+used_restore_token = False
+retried_without_token = False
+pipeline = None
+gate = None
+sink = None
+loop = None
+bus = None
+sender_name = ""
+screencast = None
+session_handle = None
 
 
 def write_status(state, note=""):
@@ -133,10 +127,68 @@ def write_status(state, note=""):
                     "note": note,
                 },
                 f,
+                ensure_ascii=False,
             )
         os.replace(tmp, STATUS_FILE)
     except Exception:
         pass
+
+
+def check_dependencies():
+    missing_pkgs = []
+    try:
+        import dbus  # noqa: F401
+        from dbus.mainloop.glib import DBusGMainLoop  # noqa: F401
+    except Exception:
+        missing_pkgs.append("python3-dbus")
+    try:
+        import gi
+        gi.require_version("Gst", "1.0")
+        from gi.repository import GLib, Gst  # noqa: F401
+    except Exception:
+        missing_pkgs.extend(["python3-gi", "gir1.2-gstreamer-1.0"])
+        return missing_pkgs
+
+    Gst.init(None)
+    element_pkg = {
+        "pipewiresrc": "gstreamer1.0-pipewire",
+        "valve": "gstreamer1.0-plugins-bad",
+        "videoscale": "gstreamer1.0-plugins-base",
+        "videoconvert": "gstreamer1.0-plugins-base",
+        "jpegenc": "gstreamer1.0-plugins-good",
+        "appsink": "gstreamer1.0-plugins-base",
+    }
+    for elem, pkg in element_pkg.items():
+        if Gst.ElementFactory.find(elem) is None and pkg not in missing_pkgs:
+            missing_pkgs.append(pkg)
+    return missing_pkgs
+
+
+def log_err(msg):
+    try:
+        sys.stderr.write(msg.rstrip() + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+missing = check_dependencies()
+if missing:
+    hint = "缺少延时摄影依赖，请安装: sudo apt install " + " ".join(dict.fromkeys(missing))
+    log_err(hint)
+    write_status("error", hint)
+    sys.exit(2)
+
+import dbus  # noqa: E402
+from dbus.mainloop.glib import DBusGMainLoop  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gst", "1.0")
+from gi.repository import GLib, Gst  # noqa: E402
+
+Gst.init(None)
+DBusGMainLoop(set_as_default=True)
+loop = GLib.MainLoop()
 
 
 def active_window_blacklisted():
@@ -165,37 +217,64 @@ def active_window_blacklisted():
         return False
 
 
-def save_sample(sample):
+def clear_restore_token():
+    try:
+        if os.path.exists(TOKEN_PATH):
+            os.remove(TOKEN_PATH)
+    except Exception:
+        pass
+
+
+def check_bus_error():
+    if pipeline is None:
+        return False
+    gst_bus = pipeline.get_bus()
+    if gst_bus is None:
+        return False
+    msg = gst_bus.pop_filtered(Gst.MessageType.ERROR)
+    if msg is None:
+        return False
+    err, debug = msg.parse_error()
+    detail = f"视频流错误: {err.message}"
+    if debug:
+        log_err(f"{detail} | {debug}")
+    else:
+        log_err(detail)
+    write_status("error", detail)
+    shutdown()
+    return True
+
+
+def save_jpeg_sample(sample):
     global frame_index
-    caps = sample.get_caps()
-    info = GstVideo.VideoInfo.new_from_caps(caps)
     buf = sample.get_buffer()
+    if buf is None:
+        return
     ok, mapinfo = buf.map(Gst.MapFlags.READ)
     if not ok:
         return
     try:
-        pixbuf = GdkPixbuf.Pixbuf.new_from_bytes(
-            GLib.Bytes.new(bytes(mapinfo.data)),
-            GdkPixbuf.Colorspace.RGB,
-            False,
-            8,
-            info.width,
-            info.height,
-            info.stride[0],
-        )
+        data = bytes(mapinfo.data)
     finally:
         buf.unmap(mapinfo)
+
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        write_status("recording", "抓帧返回无效 JPEG 数据，已跳过")
+        return
 
     frame_index += 1
     out_path = os.path.join(WORK_DIR, f"frame-{frame_index:05d}.jpg")
     tmp_path = out_path + ".tmp"
     try:
-        pixbuf.savev(tmp_path, "jpeg", ["quality"], ["82"])
+        with open(tmp_path, "wb") as f:
+            f.write(data)
         os.replace(tmp_path, out_path)
         write_status("recording", "")
     except Exception as exc:
         frame_index -= 1
-        write_status("recording", f"帧写入失败: {exc}")
+        note = f"帧写入失败: {exc}"
+        log_err(note)
+        write_status("recording", note)
 
 
 def close_gate():
@@ -213,13 +292,15 @@ def capture_once():
     if os.path.exists(STOP_FILE) or os.getppid() != PARENT_PID:
         shutdown()
         return False
+    if check_bus_error():
+        return False
     if os.path.exists(PAUSED_FILE) or sink is None or gate is None or capture_inflight:
         return True
     if active_window_blacklisted():
         write_status("recording", "检测到隐私黑名单窗口，已自动跳过本帧")
         return True
 
-    # Open the valve strictly long enough to grab one frame so idle CPU stays near 0%.
+    # Open the valve strictly long enough to grab one JPEG frame so idle CPU stays near 0%.
     capture_inflight = True
     attempts = [0]
     gate.set_property("drop", False)
@@ -229,14 +310,19 @@ def capture_once():
             close_gate()
             shutdown()
             return False
+        if check_bus_error():
+            close_gate()
+            return False
         attempts[0] += 1
         sample = sink.emit("try-pull-sample", 0)
         if sample is not None:
             close_gate()
-            save_sample(sample)
+            save_jpeg_sample(sample)
             return False
-        if attempts[0] >= 25:
+        if attempts[0] >= 30:
             close_gate()
+            if frame_index == 0:
+                write_status("recording", "等待桌面画面输出（请确认屏幕共享授权有效）")
             return False
         return True
 
@@ -255,17 +341,8 @@ def shutdown(*_args):
         pipeline = None
     gate = None
     sink = None
-    if loop.is_running():
+    if loop is not None and loop.is_running():
         loop.quit()
-
-
-signal.signal(signal.SIGTERM, shutdown)
-signal.signal(signal.SIGINT, shutdown)
-
-bus = dbus.SessionBus()
-sender_name = bus.get_unique_name().lstrip(":").replace(".", "_")
-portal = bus.get_object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
-screencast = dbus.Interface(portal, "org.freedesktop.portal.ScreenCast")
 
 
 def next_token():
@@ -284,107 +361,173 @@ def watch_request(token, handler):
     )
 
 
-session_handle = None
-
-
 def on_start_response(response, results):
-    global pipeline, gate, sink
-    if int(response) != 0:
-        write_status("denied", "桌面共享未授权，本次未录制延时摄影")
+    global pipeline, gate, sink, retried_without_token
+    try:
+        code = int(response)
+        if code != 0:
+            if used_restore_token and not retried_without_token and code != 1:
+                retried_without_token = True
+                clear_restore_token()
+                write_status("authorizing", "屏幕共享凭证已失效，正在重新申请授权…")
+                start_portal_session(allow_token=False)
+                return
+            if code == 1:
+                write_status("denied", "桌面共享未授权，本次未录制延时摄影")
+            else:
+                if used_restore_token:
+                    clear_restore_token()
+                write_status("error", f"ScreenCast 启动失败 (portal code={code})")
+            shutdown()
+            return
+        restore_token = str(results.get("restore_token", ""))
+        if restore_token:
+            try:
+                with open(TOKEN_PATH, "w", encoding="utf-8") as f:
+                    f.write(restore_token)
+            except Exception:
+                pass
+        streams = results.get("streams", [])
+        if not streams:
+            write_status("error", "未获取到桌面视频流")
+            shutdown()
+            return
+        node_id = int(streams[0][0])
+        fd_obj = screencast.OpenPipeWireRemote(session_handle, dbus.Dictionary({}, signature="sv"))
+        fd = fd_obj.take()
+        # Use native GStreamer jpegenc + async=false to avoid GdkPixbuf/glycin Rgba8 bugs and preroll stalls.
+        desc = (
+            f"pipewiresrc fd={fd} path={node_id} do-timestamp=true ! "
+            "valve name=gate drop=true ! "
+            "videoscale ! video/x-raw,width=1280,pixel-aspect-ratio=1/1 ! "
+            "videoconvert ! video/x-raw,format=I420 ! "
+            "jpegenc quality=82 ! "
+            "appsink name=sink max-buffers=1 drop=true sync=false async=false emit-signals=false"
+        )
+        pipeline = Gst.parse_launch(desc)
+        gate = pipeline.get_by_name("gate")
+        sink = pipeline.get_by_name("sink")
+        ret = pipeline.set_state(Gst.State.PLAYING)
+        if ret == Gst.StateChangeReturn.FAILURE:
+            write_status("error", "GStreamer 管道启动失败，请检查 gstreamer1.0-pipewire")
+            shutdown()
+            return
+        write_status("recording", "")
+        GLib.timeout_add(1200, lambda: (capture_once(), False)[1])
+        GLib.timeout_add_seconds(INTERVAL, capture_once)
+    except Exception as exc:
+        log_err(traceback.format_exc())
+        write_status("error", f"启动延时摄影采集失败: {exc}")
         shutdown()
-        return
-    restore_token = str(results.get("restore_token", ""))
-    if restore_token:
-        try:
-            with open(TOKEN_PATH, "w", encoding="utf-8") as f:
-                f.write(restore_token)
-        except Exception:
-            pass
-    streams = results.get("streams", [])
-    if not streams:
-        write_status("error", "未获取到桌面视频流")
-        shutdown()
-        return
-    node_id = int(streams[0][0])
-    fd_obj = screencast.OpenPipeWireRemote(session_handle, dbus.Dictionary({}, signature="sv"))
-    fd = fd_obj.take()
-    desc = (
-        f"pipewiresrc fd={fd} path={node_id} do-timestamp=true ! "
-        "valve name=gate drop=true ! "
-        "videoscale ! video/x-raw,width=1280,pixel-aspect-ratio=1/1 ! "
-        "videoconvert ! video/x-raw,format=RGB ! "
-        "appsink name=sink max-buffers=1 drop=true sync=false emit-signals=false"
-    )
-    pipeline = Gst.parse_launch(desc)
-    gate = pipeline.get_by_name("gate")
-    sink = pipeline.get_by_name("sink")
-    pipeline.set_state(Gst.State.PLAYING)
-    write_status("recording", "")
-    GLib.timeout_add(1600, lambda: (capture_once(), False)[1])
-    GLib.timeout_add_seconds(INTERVAL, capture_once)
 
 
 def on_select_response(response, _results):
-    if int(response) != 0:
-        write_status("denied", "未选择录制屏幕")
+    global retried_without_token
+    try:
+        code = int(response)
+        if code != 0:
+            if used_restore_token and not retried_without_token and code != 1:
+                retried_without_token = True
+                clear_restore_token()
+                write_status("authorizing", "屏幕共享凭证已失效，正在重新申请授权…")
+                start_portal_session(allow_token=False)
+                return
+            if code == 1:
+                write_status("denied", "未选择录制屏幕，本次未录制延时摄影")
+            else:
+                if used_restore_token:
+                    clear_restore_token()
+                write_status("error", f"选择录制屏幕失败 (portal code={code})")
+            shutdown()
+            return
+        tok = next_token()
+        watch_request(tok, on_start_response)
+        screencast.Start(
+            session_handle,
+            "",
+            dbus.Dictionary({"handle_token": tok}, signature="sv"),
+        )
+    except Exception as exc:
+        log_err(traceback.format_exc())
+        write_status("error", f"屏幕共享选择失败: {exc}")
         shutdown()
-        return
-    tok = next_token()
-    watch_request(tok, on_start_response)
-    screencast.Start(
-        session_handle,
-        "",
-        dbus.Dictionary({"handle_token": tok}, signature="sv"),
-    )
 
 
 def on_create_response(response, results):
-    global session_handle
-    if int(response) != 0:
-        write_status("error", "无法创建 ScreenCast 会话")
+    global session_handle, used_restore_token
+    try:
+        code = int(response)
+        if code != 0:
+            write_status("error", f"无法创建 ScreenCast 会话 (portal code={code})")
+            shutdown()
+            return
+        session_handle = str(results.get("session_handle", ""))
+        tok = next_token()
+        watch_request(tok, on_select_response)
+        opts = {
+            "handle_token": tok,
+            "types": dbus.UInt32(1),
+            "multiple": dbus.Boolean(False),
+            "cursor_mode": dbus.UInt32(1),
+            "persist_mode": dbus.UInt32(2),
+        }
+        used_restore_token = False
+        if not retried_without_token and os.path.exists(TOKEN_PATH):
+            try:
+                saved = open(TOKEN_PATH, "r", encoding="utf-8").read().strip()
+                if saved:
+                    opts["restore_token"] = saved
+                    used_restore_token = True
+            except Exception:
+                pass
+        screencast.SelectSources(session_handle, dbus.Dictionary(opts, signature="sv"))
+    except Exception as exc:
+        log_err(traceback.format_exc())
+        write_status("error", f"创建 ScreenCast 会话失败: {exc}")
         shutdown()
-        return
-    session_handle = str(results.get("session_handle", ""))
-    tok = next_token()
-    watch_request(tok, on_select_response)
-    opts = {
-        "handle_token": tok,
-        "types": dbus.UInt32(1),
-        "multiple": dbus.Boolean(False),
-        "cursor_mode": dbus.UInt32(1),
-        "persist_mode": dbus.UInt32(2),
-    }
-    if os.path.exists(TOKEN_PATH):
-        try:
-            saved = open(TOKEN_PATH, "r", encoding="utf-8").read().strip()
-            if saved:
-                opts["restore_token"] = saved
-        except Exception:
-            pass
-    screencast.SelectSources(session_handle, dbus.Dictionary(opts, signature="sv"))
 
 
-write_status("authorizing", "等待系统屏幕录制授权…")
-init_tok = next_token()
-watch_request(init_tok, on_create_response)
-screencast.CreateSession(
-    dbus.Dictionary(
-        {
-            "handle_token": init_tok,
-            "session_handle_token": f"lumina_sess_{os.getpid()}",
-        },
-        signature="sv",
+def start_portal_session(allow_token=True):
+    global retried_without_token
+    if not allow_token:
+        retried_without_token = True
+    init_tok = next_token()
+    watch_request(init_tok, on_create_response)
+    screencast.CreateSession(
+        dbus.Dictionary(
+            {
+                "handle_token": init_tok,
+                "session_handle_token": f"lumina_sess_{os.getpid()}_{req_counter}",
+            },
+            signature="sv",
+        )
     )
-)
 
-GLib.timeout_add_seconds(
-    1,
-    lambda: (shutdown(), False)[1]
-    if (os.path.exists(STOP_FILE) or os.getppid() != PARENT_PID)
-    else True,
-)
+
+def watchdog():
+    if os.path.exists(STOP_FILE) or os.getppid() != PARENT_PID:
+        shutdown()
+        return False
+    if check_bus_error():
+        return False
+    return True
+
+
+signal.signal(signal.SIGTERM, shutdown)
+signal.signal(signal.SIGINT, shutdown)
+
 try:
+    bus = dbus.SessionBus()
+    sender_name = bus.get_unique_name().lstrip(":").replace(".", "_")
+    portal = bus.get_object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
+    screencast = dbus.Interface(portal, "org.freedesktop.portal.ScreenCast")
+    write_status("authorizing", "等待系统屏幕录制授权…")
+    start_portal_session(allow_token=True)
+    GLib.timeout_add_seconds(1, watchdog)
     loop.run()
+except Exception as exc:
+    log_err(traceback.format_exc())
+    write_status("error", f"Wayland 延时摄影初始化失败: {exc}")
 finally:
     shutdown()
 "#;
@@ -402,6 +545,7 @@ struct ActiveCapture {
 pub struct TimelapseManager {
     pub config: TimelapseConfig,
     active: Option<ActiveCapture>,
+    last_note: Option<String>,
 }
 
 impl TimelapseManager {
@@ -416,6 +560,7 @@ impl TimelapseManager {
         Self {
             config,
             active: None,
+            last_note: None,
         }
     }
 
@@ -470,12 +615,16 @@ impl TimelapseManager {
                 .unwrap_or(false);
 
         if is_wayland {
+            self.last_note = None;
             let script_path = base_dir.join(".wayland_capture.py");
             if fs::write(&script_path, WAYLAND_CAPTURE_PY).is_ok() {
                 let token_path = data_dir.join("screencast-token.txt");
                 let blacklist_json =
                     serde_json::to_string(&self.config.blacklist).unwrap_or_else(|_| "[]".into());
-                if let Ok(child) = Command::new("python3")
+                let stderr_cfg = fs::File::create(work_dir.join("capture.log"))
+                    .map(Stdio::from)
+                    .unwrap_or_else(|_| Stdio::null());
+                match Command::new("python3")
                     .arg(&script_path)
                     .arg(&work_dir)
                     .arg(&token_path)
@@ -483,19 +632,26 @@ impl TimelapseManager {
                     .arg(blacklist_json)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stderr(stderr_cfg)
                     .spawn()
                 {
-                    self.active = Some(ActiveCapture {
-                        work_dir,
-                        interval_sec,
-                        backend: "wayland-portal".into(),
-                        paused: false,
-                        child: Some(child),
-                        x11_stop: None,
-                        cached_frames: (std::time::Instant::now(), 0),
-                    });
-                    return;
+                    Ok(child) => {
+                        self.active = Some(ActiveCapture {
+                            work_dir,
+                            interval_sec,
+                            backend: "wayland-portal".into(),
+                            paused: false,
+                            child: Some(child),
+                            x11_stop: None,
+                            cached_frames: (std::time::Instant::now(), 0),
+                        });
+                        return;
+                    }
+                    Err(err) => {
+                        self.last_note = Some(format!(
+                            "无法启动 python3 延时摄影进程 ({err})；请安装 python3、python3-dbus、python3-gi、gstreamer1.0-pipewire、gstreamer1.0-plugins-good"
+                        ));
+                    }
                 }
             }
         }
@@ -576,28 +732,36 @@ impl TimelapseManager {
         active.cached_frames.1
     }
 
-    pub fn status(&self, data_dir: &Path) -> TimelapseStatus {
+    pub fn status(&mut self, data_dir: &Path) -> TimelapseStatus {
         let (storage_bytes, clip_count) = storage_stats(&timelapses_dir(data_dir));
-        if let Some(active) = &self.active {
-            let note = fs::read_to_string(active.work_dir.join("status.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| {
-                    v.get("note")
-                        .and_then(|n| n.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string())
-                });
+        if let Some(active) = self.active.as_mut() {
+            let mut recording = true;
+            let mut note = read_status_note(&active.work_dir);
+            if let Some(child) = active.child.as_mut() {
+                if let Ok(Some(exit)) = child.try_wait() {
+                    recording = false;
+                    if note.is_none() {
+                        note = read_capture_log_tail(&active.work_dir)
+                            .or_else(|| Some(format!("延时摄影进程已退出 ({exit})")));
+                    }
+                    if note.is_some() {
+                        self.last_note = note.clone();
+                    }
+                }
+            }
+            if note.is_some() {
+                self.last_note = note.clone();
+            }
             TimelapseStatus {
                 enabled: self.config.enabled,
-                recording: true,
+                recording,
                 paused: active.paused,
                 captured_frames: count_frames(&active.work_dir),
                 interval_sec: active.interval_sec,
                 backend: active.backend.clone(),
                 storage_bytes,
                 clip_count,
-                status_note: note,
+                status_note: note.or_else(|| self.last_note.clone()),
             }
         } else {
             TimelapseStatus {
@@ -613,7 +777,7 @@ impl TimelapseManager {
                 },
                 storage_bytes,
                 clip_count,
-                status_note: None,
+                status_note: self.last_note.clone(),
             }
         }
     }
@@ -623,19 +787,46 @@ impl TimelapseManager {
             return;
         };
         stop_active_worker(&mut active);
+        if let Some(note) = read_status_note(&active.work_dir) {
+            self.last_note = Some(note);
+        }
         let _ = fs::remove_dir_all(&active.work_dir);
     }
 
     pub fn finish_and_take_workdir(&mut self) -> Option<(PathBuf, u64)> {
         let mut active = self.active.take()?;
         stop_active_worker(&mut active);
+        let note = read_status_note(&active.work_dir)
+            .or_else(|| read_capture_log_tail(&active.work_dir));
         let frames = count_frames(&active.work_dir);
         if frames == 0 {
+            self.last_note = note.or_else(|| {
+                Some("本轮未采集到桌面帧；若在 Wayland 下请检查屏幕共享授权与 gstreamer1.0-pipewire".into())
+            });
             let _ = fs::remove_dir_all(&active.work_dir);
             return None;
         }
+        self.last_note = None;
         Some((active.work_dir, active.interval_sec))
     }
+}
+
+fn read_status_note(work_dir: &Path) -> Option<String> {
+    fs::read_to_string(work_dir.join("status.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("note")
+                .and_then(|n| n.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+        })
+}
+
+fn read_capture_log_tail(work_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(work_dir.join("capture.log")).ok()?;
+    let last = text.lines().rev().find(|l| !l.trim().is_empty())?.trim();
+    Some(last.chars().take(220).collect())
 }
 
 fn stop_active_worker(active: &mut ActiveCapture) {

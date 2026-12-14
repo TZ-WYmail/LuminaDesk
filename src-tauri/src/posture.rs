@@ -67,6 +67,7 @@ pub struct PostureRuntimeStatus {
     pub camera_device: Option<String>,
     pub last_error: Option<String>,
     pub live_status: String,
+    pub last_sample: Option<PosturePoseSample>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,8 +76,22 @@ pub struct PosturePoseSample {
     pub ok: bool,
     pub detected: bool,
     pub keypoints: Vec<[f32; 3]>, // [y, x, score] normalized 0..1
+    pub face_score: f32,
+    pub shoulder_score: f32,
+    pub luma_avg: f32,
     pub issue: Option<String>,
     pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PosturePreviewSnapshot {
+    pub active: bool,
+    pub remaining_sec: u64,
+    pub camera_open: bool,
+    pub sample: Option<PosturePoseSample>,
+    pub frame_data_url: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -158,21 +173,28 @@ pub fn resolve_ort_library(data_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn find_capture_camera() -> Option<(usize, String)> {
-    for index in 0..6 {
+pub fn find_capture_cameras() -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    for index in 0..10 {
         let Ok(dev) = Device::new(index) else {
             continue;
         };
         let Ok(caps) = dev.query_caps() else {
             continue;
         };
-        if caps.capabilities.contains(kodecs_v4l::capability::Flags::VIDEO_CAPTURE) {
-            if dev.enum_formats().map(|f| !f.is_empty()).unwrap_or(false) {
-                return Some((index, format!("/dev/video{index}")));
-            }
+        if caps
+            .capabilities
+            .contains(kodecs_v4l::capability::Flags::VIDEO_CAPTURE)
+            && dev.enum_formats().map(|f| !f.is_empty()).unwrap_or(false)
+        {
+            found.push((index, format!("/dev/video{index}")));
         }
     }
-    None
+    found
+}
+
+pub fn find_capture_camera() -> Option<(usize, String)> {
+    find_capture_cameras().into_iter().next()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -302,8 +324,12 @@ impl OrtPoseSession {
             .map_err(|e| format!("创建推理会话构造器失败: {e}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| format!("设置图优化级别失败: {e}"))?
+            .with_parallel_execution(false)
+            .map_err(|e| format!("设置顺序推理失败: {e}"))?
             .with_intra_threads(1)
             .map_err(|e| format!("设置单线程推理失败: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| format!("设置单线程图调度失败: {e}"))?
             .commit_from_file(&model_path)
             .map_err(|e| format!("加载 MoveNet ONNX 失败: {e}"))?;
 
@@ -417,25 +443,13 @@ struct ActiveCamera {
 }
 
 impl ActiveCamera {
-    fn open(warmup_frames: usize) -> Result<Self, String> {
-        let (index, device_path) =
-            find_capture_camera().ok_or_else(|| "未检测到可用摄像头 (/dev/video*)".to_string())?;
-        let dev = Device::new(index).map_err(|e| format!("打开摄像头失败 ({device_path}): {e}"))?;
-        let formats = dev
-            .enum_formats()
-            .map_err(|e| format!("枚举摄像头格式失败: {e}"))?;
-        let supports_mjpg = formats.iter().any(|f| f.fourcc.repr == *b"MJPG");
-        let supports_yuyv = formats.iter().any(|f| f.fourcc.repr == *b"YUYV");
-        let target_fourcc = if supports_yuyv {
-            FourCC::new(b"YUYV")
-        } else if supports_mjpg {
-            FourCC::new(b"MJPG")
-        } else if let Some(first) = formats.first() {
-            first.fourcc
-        } else {
-            return Err("摄像头不支持可用的像素格式".into());
-        };
-
+    fn open_device_with_fourcc(
+        index: usize,
+        device_path: &str,
+        target_fourcc: FourCC,
+        warmup_frames: usize,
+    ) -> Result<Self, String> {
+        let dev = Device::new(index).map_err(|e| format!("打开 {device_path} 失败: {e}"))?;
         let mut fmt = dev
             .format()
             .unwrap_or_else(|_| Format::new(320, 240, target_fourcc));
@@ -444,21 +458,30 @@ impl ActiveCamera {
         fmt.fourcc = target_fourcc;
         let negotiated = dev
             .set_format(&fmt)
-            .map_err(|e| format!("设置摄像头 320x240 采集格式失败: {e}"))?;
+            .map_err(|e| format!("设置 {device_path} 320x240 采集格式失败: {e}"))?;
 
-        let mut stream = Stream::with_buffers(&dev, Type::VideoCapture, 2)
-            .map_err(|e| format!("分配摄像头采集缓冲失败: {e}"))?;
-        stream.set_timeout(Duration::from_millis(1200));
+        let mut stream = Stream::with_buffers(&dev, Type::VideoCapture, 3)
+            .map_err(|e| format!("分配 {device_path} 采集缓冲失败: {e}"))?;
+        stream.set_timeout(Duration::from_millis(2000));
         let mut streaming = stream
             .start()
-            .map_err(|(e, _)| format!("启动摄像头采集失败: {e}"))?;
+            .map_err(|(e, _)| format!("启动 {device_path} 采集失败: {e}"))?;
 
+        let mut got_any = false;
         for _ in 0..warmup_frames {
-            let _ = streaming.next_frame();
+            if streaming.next_frame().is_ok() {
+                got_any = true;
+            }
+        }
+        if warmup_frames > 0 && !got_any {
+            return Err(format!(
+                "摄像头 {device_path} ({}) 预热超时，未返回图像帧",
+                String::from_utf8_lossy(&negotiated.fourcc.repr)
+            ));
         }
 
         Ok(Self {
-            _device_path: device_path,
+            _device_path: device_path.to_string(),
             width: negotiated.width.max(1),
             height: negotiated.height.max(1),
             fourcc: negotiated.fourcc.repr,
@@ -467,11 +490,61 @@ impl ActiveCamera {
         })
     }
 
+    fn open(warmup_frames: usize) -> Result<Self, String> {
+        let candidates = find_capture_cameras();
+        if candidates.is_empty() {
+            return Err(
+                "未检测到可用摄像头 (/dev/video*)，请检查连接、隐私开关或 video 组权限".into(),
+            );
+        }
+
+        let mut errors = Vec::new();
+        for (index, device_path) in candidates {
+            let Ok(dev) = Device::new(index) else {
+                errors.push(format!("{device_path}: 无法打开设备"));
+                continue;
+            };
+            let Ok(formats) = dev.enum_formats() else {
+                errors.push(format!("{device_path}: 无法枚举像素格式"));
+                continue;
+            };
+            let mut preferred = Vec::new();
+            if formats.iter().any(|f| f.fourcc.repr == *b"YUYV") {
+                preferred.push(FourCC::new(b"YUYV"));
+            }
+            if formats.iter().any(|f| f.fourcc.repr == *b"MJPG") {
+                preferred.push(FourCC::new(b"MJPG"));
+            }
+            if preferred.is_empty() {
+                if let Some(first) = formats.first() {
+                    preferred.push(first.fourcc);
+                } else {
+                    errors.push(format!("{device_path}: 无可用像素格式"));
+                    continue;
+                }
+            }
+            drop(dev);
+
+            for fourcc in preferred {
+                match Self::open_device_with_fourcc(index, &device_path, fourcc, warmup_frames) {
+                    Ok(cam) => return Ok(cam),
+                    Err(err) => errors.push(err),
+                }
+            }
+        }
+
+        Err(format!("无法启动摄像头: {}", errors.join("；")))
+    }
+
     fn capture_rgb(&mut self) -> Result<(Vec<u8>, u32, u32), String> {
-        let (buf, meta) = self
-            .stream
-            .next_frame()
-            .map_err(|e| format!("读取摄像头帧失败: {e}"))?;
+        let (buf, meta) = match self.stream.next_frame() {
+            Ok(pair) => pair,
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => self
+                .stream
+                .next_frame()
+                .map_err(|e| format!("读取摄像头帧超时 ({}): {e}", self._device_path))?,
+            Err(err) => return Err(format!("读取摄像头帧失败 ({}): {err}", self._device_path)),
+        };
         let len = (meta.bytesused as usize).min(buf.len());
         let frame = &buf[..len];
         if self.fourcc == *b"YUYV" {
@@ -654,7 +727,10 @@ fn extract_geometry(kp: &[[f32; 3]]) -> Option<ExtractedGeometry> {
 pub fn build_baseline_from_samples(samples: &[Vec<[f32; 3]>]) -> Result<PostureBaseline, String> {
     let geos: Vec<ExtractedGeometry> = samples.iter().filter_map(|kp| extract_geometry(kp)).collect();
     if geos.len() < 2 {
-        return Err("未能清晰捕捉到面部与眼部特征，请面向摄像头保持光线充足后再定标".into());
+        return Err(
+            "未能清晰捕捉到面部与眼部特征，请确认摄像头未被遮挡、面向屏幕且光线充足后再定标"
+                .into(),
+        );
     }
     let mut nose_ys: Vec<f32> = geos.iter().map(|g| g.nose_y).collect();
     let mut eye_mid_ys: Vec<f32> = geos.iter().map(|g| g.eye_mid_y).collect();
@@ -854,8 +930,155 @@ fn is_on_low_battery() -> bool {
     false
 }
 
+fn average_luma(rgb: &[u8]) -> f32 {
+    if rgb.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0f64;
+    let mut count = 0u64;
+    let mut i = 0usize;
+    while i + 2 < rgb.len() {
+        let r = rgb[i] as f64;
+        let g = rgb[i + 1] as f64;
+        let b = rgb[i + 2] as f64;
+        sum += 0.299 * r + 0.587 * g + 0.114 * b;
+        count += 1;
+        i += 24; // sample every 8th pixel for near-zero CPU cost
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum / count as f64) as f32
+    }
+}
+
+fn build_pose_sample(
+    keypoints: Vec<[f32; 3]>,
+    rgb: &[u8],
+    baseline_opt: Option<&PostureBaseline>,
+) -> PosturePoseSample {
+    let luma_avg = average_luma(rgb);
+    let face_score = if keypoints.len() >= 3 {
+        (keypoints[0][2] + keypoints[1][2] + keypoints[2][2]) / 3.0
+    } else {
+        0.0
+    };
+    let shoulder_score = if keypoints.len() >= 7 {
+        (keypoints[5][2] + keypoints[6][2]) / 2.0
+    } else {
+        0.0
+    };
+    let detected = extract_geometry(&keypoints).is_some();
+    let issue = if detected {
+        baseline_opt
+            .map(|b| evaluate_keypoints(b, &keypoints))
+            .and_then(|kind| kind.reason_cn().map(|s| s.to_string()))
+    } else {
+        None
+    };
+
+    let message = if luma_avg < 18.0 {
+        format!(
+            "画面过暗（亮度 {:.0}），请开启照明或检查摄像头物理遮挡",
+            luma_avg
+        )
+    } else if !detected {
+        "未检测到清晰人脸，请面向镜头并保持居中".into()
+    } else if shoulder_score < 0.20 {
+        "已识别面部，建议略微后退或调整俯仰角露出双肩".into()
+    } else if let Some(ref iss) = issue {
+        iss.clone()
+    } else {
+        "面部与双肩均已清晰入镜，随时可以开始定标".into()
+    };
+
+    PosturePoseSample {
+        ok: true,
+        detected,
+        keypoints,
+        face_score,
+        shoulder_score,
+        luma_avg,
+        issue,
+        message: Some(message),
+    }
+}
+
+/// Encodes an RGB24 frame into a top-down 24-bit BMP data URL strictly in memory
+/// (capped at width 320 to keep IPC bandwidth & memory negligible).
+pub fn encode_rgb_bmp_data_url(rgb: &[u8], src_w: u32, src_h: u32) -> Option<String> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let expected_src = (src_w as usize)
+        .checked_mul(src_h as usize)?
+        .checked_mul(3)?;
+    if rgb.len() < expected_src {
+        return None;
+    }
+
+    let (dst_w, dst_h) = if src_w > 320 {
+        let h = ((src_h as f64 * 320.0) / src_w as f64).round().max(1.0) as u32;
+        (320u32, h)
+    } else {
+        (src_w, src_h)
+    };
+    let row_stride = ((dst_w as usize) * 3 + 3) & !3;
+    let pixel_bytes = row_stride * (dst_h as usize);
+    let file_size = 54 + pixel_bytes;
+
+    let mut bmp = Vec::with_capacity(file_size);
+    // BITMAPFILEHEADER (14 bytes)
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes) — negative height for top-down row order
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(dst_w as i32).to_le_bytes());
+    bmp.extend_from_slice(&(-(dst_h as i32)).to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+    bmp.extend_from_slice(&24u16.to_le_bytes()); // bit count
+    bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    bmp.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+
+    let pad = row_stride - (dst_w as usize) * 3;
+    let mut row = vec![0u8; row_stride];
+    for dy in 0..dst_h {
+        let sy = ((dy as u64 * src_h as u64) / dst_h as u64) as usize;
+        for dx in 0..dst_w {
+            let sx = ((dx as u64 * src_w as u64) / dst_w as u64) as usize;
+            let s_idx = (sy * src_w as usize + sx) * 3;
+            let d_idx = (dx as usize) * 3;
+            row[d_idx] = rgb[s_idx + 2]; // B
+            row[d_idx + 1] = rgb[s_idx + 1]; // G
+            row[d_idx + 2] = rgb[s_idx]; // R
+        }
+        if pad > 0 {
+            for b in &mut row[(dst_w as usize) * 3..row_stride] {
+                *b = 0;
+            }
+        }
+        bmp.extend_from_slice(&row);
+    }
+
+    Some(format!(
+        "data:image/bmp;base64,{}",
+        crate::timelapse::base64_encode(&bmp)
+    ))
+}
+
 struct WorkerState {
     desired_active: bool,
+    preview_deadline: Option<Instant>,
+    preview_sample: Option<PosturePoseSample>,
+    preview_frame_data_url: Option<String>,
+    calibration_active: bool,
+    camera_held: bool,
     interval_ms: u64,
     baseline: Option<PostureBaseline>,
     downloading: bool,
@@ -864,9 +1087,56 @@ struct WorkerState {
     stop_requested: bool,
 }
 
+struct CalibrationGuard<'a> {
+    shared: &'a (Mutex<WorkerState>, Condvar),
+    session_slot: &'a Mutex<Option<OrtPoseSession>>,
+}
+
+impl<'a> CalibrationGuard<'a> {
+    fn acquire(
+        shared: &'a (Mutex<WorkerState>, Condvar),
+        session_slot: &'a Mutex<Option<OrtPoseSession>>,
+    ) -> Self {
+        let (lock, cvar) = shared;
+        let mut st = lock.lock().unwrap();
+        st.calibration_active = true;
+        cvar.notify_all();
+        // Wait briefly for worker_loop to release /dev/video* so calibration never hits EBUSY.
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        while st.camera_held && !st.stop_requested {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _) = cvar.wait_timeout(st, deadline - now).unwrap();
+            st = next;
+        }
+        Self {
+            shared,
+            session_slot,
+        }
+    }
+}
+
+impl Drop for CalibrationGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.shared;
+        let mut st = lock.lock().unwrap();
+        st.calibration_active = false;
+        let should_release_session = !st.desired_active;
+        cvar.notify_all();
+        drop(st);
+        if should_release_session {
+            // Drop ORT session memory immediately when posture monitoring is idle.
+            *self.session_slot.lock().unwrap() = None;
+        }
+    }
+}
+
 pub struct PostureManager {
     data_dir: PathBuf,
     shared: Arc<(Mutex<WorkerState>, Condvar)>,
+    session: Arc<Mutex<Option<OrtPoseSession>>>,
 }
 
 impl PostureManager {
@@ -874,6 +1144,11 @@ impl PostureManager {
         let shared = Arc::new((
             Mutex::new(WorkerState {
                 desired_active: false,
+                preview_deadline: None,
+                preview_sample: None,
+                preview_frame_data_url: None,
+                calibration_active: false,
+                camera_held: false,
                 interval_ms: 2000,
                 baseline,
                 downloading: false,
@@ -883,15 +1158,34 @@ impl PostureManager {
             }),
             Condvar::new(),
         ));
+        let session = Arc::new(Mutex::new(None));
 
         let thread_shared = Arc::clone(&shared);
+        let thread_session = Arc::clone(&session);
         let thread_dir = data_dir.to_path_buf();
-        std::thread::spawn(move || worker_loop(thread_dir, thread_shared));
+        std::thread::spawn(move || worker_loop(thread_dir, thread_shared, thread_session));
 
         Self {
             data_dir: data_dir.to_path_buf(),
             shared,
+            session,
         }
+    }
+
+    fn run_inference(
+        &self,
+        rgb: &[u8],
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<[f32; 3]>, String> {
+        let (inp, px, py, sw, sh) = letterbox_rgb_192(rgb, w, h);
+        let mut slot = self.session.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(OrtPoseSession::load(&self.data_dir)?);
+        }
+        slot.as_mut()
+            .unwrap()
+            .infer(&inp, px, py, sw, sh)
     }
 
     pub fn set_baseline(&self, baseline: Option<PostureBaseline>) {
@@ -990,6 +1284,7 @@ impl PostureManager {
             camera_device: cam,
             last_error: st.last_error.clone(),
             live_status: st.tracker.current_status.clone(),
+            last_sample: None,
         }
     }
 
@@ -1013,61 +1308,118 @@ impl PostureManager {
         Ok(self.runtime_status())
     }
 
+    pub fn start_preview(&self, duration_secs: u64) -> Result<PosturePreviewSnapshot, String> {
+        if !verify_model_file(&model_file_path(&self.data_dir))
+            || resolve_ort_library(&self.data_dir).is_none()
+        {
+            return Err("坐姿模型或 ONNX Runtime 尚未就绪，请先下载模型".into());
+        }
+        let secs = duration_secs.clamp(5, 60);
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        st.last_error = None;
+        st.preview_sample = None;
+        st.preview_frame_data_url = None;
+        st.preview_deadline = Some(Instant::now() + Duration::from_secs(secs));
+        cvar.notify_all();
+        Ok(PosturePreviewSnapshot {
+            active: true,
+            remaining_sec: secs,
+            camera_open: st.camera_held,
+            sample: None,
+            frame_data_url: None,
+            last_error: None,
+        })
+    }
+
+    pub fn stop_preview(&self) -> PosturePreviewSnapshot {
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        st.preview_deadline = None;
+        st.preview_frame_data_url = None;
+        cvar.notify_all();
+        PosturePreviewSnapshot {
+            active: false,
+            remaining_sec: 0,
+            camera_open: st.desired_active && st.camera_held,
+            sample: st.preview_sample.clone(),
+            frame_data_url: None,
+            last_error: st.last_error.clone(),
+        }
+    }
+
+    pub fn preview_snapshot(&self) -> PosturePreviewSnapshot {
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        let now = Instant::now();
+        let remaining_sec = match st.preview_deadline {
+            Some(deadline) if deadline > now => deadline.duration_since(now).as_secs().max(1),
+            Some(_) => {
+                st.preview_deadline = None;
+                st.preview_frame_data_url = None;
+                cvar.notify_all();
+                0
+            }
+            None => 0,
+        };
+        PosturePreviewSnapshot {
+            active: remaining_sec > 0,
+            remaining_sec,
+            camera_open: st.camera_held,
+            sample: st.preview_sample.clone(),
+            frame_data_url: if remaining_sec > 0 {
+                st.preview_frame_data_url.clone()
+            } else {
+                None
+            },
+            last_error: st.last_error.clone(),
+        }
+    }
+
     /// Probes one pose frame from webcam (keypoints ONLY; frame dropped immediately).
     pub fn probe_pose_once(&self) -> Result<PosturePoseSample, String> {
+        let _guard = CalibrationGuard::acquire(&self.shared, &self.session);
         let _ = get_or_init_ort_env(&self.data_dir)?;
-        let mut session = OrtPoseSession::load(&self.data_dir)?;
-        let mut cam = ActiveCamera::open(3)?;
+        let mut cam = ActiveCamera::open(4)?;
         let (rgb, w, h) = cam.capture_rgb()?;
         drop(cam); // Release camera hardware immediately after probe
 
-        let (inp, px, py, sw, sh) = letterbox_rgb_192(&rgb, w, h);
-        let keypoints = session.infer(&inp, px, py, sw, sh)?;
+        let keypoints = self.run_inference(&rgb, w, h)?;
         let baseline_opt = self.shared.0.lock().unwrap().baseline.clone();
-        let detected = extract_geometry(&keypoints).is_some();
-        let issue = if detected {
-            baseline_opt
-                .as_ref()
-                .map(|b| evaluate_keypoints(b, &keypoints))
-                .and_then(|kind| kind.reason_cn().map(|s| s.to_string()))
-        } else {
-            None
-        };
-
-        Ok(PosturePoseSample {
-            ok: true,
-            detected,
-            keypoints,
-            issue,
-            message: if detected {
-                Some("已识别到坐姿关键点".into())
-            } else {
-                Some("画面中未清晰检测到人脸与肩部，请调整机位或光线".into())
-            },
-        })
+        Ok(build_pose_sample(keypoints, &rgb, baseline_opt.as_ref()))
     }
 
     /// Samples ~5 pose frames over ~1.5s, computes median baseline, saves to SQLite, releases camera.
     pub fn calibrate_and_save(&self, conn: &Connection) -> Result<PostureRuntimeStatus, String> {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            st.preview_deadline = None;
+            st.preview_frame_data_url = None;
+            st.last_error = None;
+            cvar.notify_all();
+        }
+        let _guard = CalibrationGuard::acquire(&self.shared, &self.session);
         let _ = get_or_init_ort_env(&self.data_dir)?;
-        let mut session = OrtPoseSession::load(&self.data_dir)?;
-        let mut cam = ActiveCamera::open(4)?;
+        let mut cam = ActiveCamera::open(5)?;
         let mut collected = Vec::with_capacity(6);
+        let mut last_sample: Option<PosturePoseSample> = None;
 
-        for attempt in 0..8 {
+        for attempt in 0..10 {
             if let Ok((rgb, w, h)) = cam.capture_rgb() {
-                let (inp, px, py, sw, sh) = letterbox_rgb_192(&rgb, w, h);
-                if let Ok(kp) = session.infer(&inp, px, py, sw, sh) {
-                    if extract_geometry(&kp).is_some() {
+                if let Ok(kp) = self.run_inference(&rgb, w, h) {
+                    let sample = build_pose_sample(kp.clone(), &rgb, None);
+                    if sample.detected {
                         collected.push(kp);
                     }
+                    last_sample = Some(sample);
                 }
             }
             if collected.len() >= 5 {
                 break;
             }
-            if attempt < 7 {
-                std::thread::sleep(Duration::from_millis(220));
+            if attempt < 9 {
+                std::thread::sleep(Duration::from_millis(160));
             }
         }
         drop(cam); // Release hardware LED immediately
@@ -1076,84 +1428,195 @@ impl PostureManager {
         let json = serde_json::to_string(&baseline).map_err(|e| e.to_string())?;
         store::set_kv(conn, BASELINE_KV_KEY, &json)?;
         self.set_baseline(Some(baseline));
-        Ok(self.runtime_status())
+
+        let mut status = self.runtime_status();
+        status.last_sample = last_sample;
+        Ok(status)
     }
 
     pub fn shutdown(&self) {
         let (lock, cvar) = &*self.shared;
         let mut st = lock.lock().unwrap();
         st.desired_active = false;
+        st.preview_deadline = None;
+        st.preview_frame_data_url = None;
         st.stop_requested = true;
         cvar.notify_all();
     }
 }
 
-fn worker_loop(data_dir: PathBuf, shared: Arc<(Mutex<WorkerState>, Condvar)>) {
+fn worker_loop(
+    data_dir: PathBuf,
+    shared: Arc<(Mutex<WorkerState>, Condvar)>,
+    session_slot: Arc<Mutex<Option<OrtPoseSession>>>,
+) {
     let (lock, cvar) = &*shared;
     let mut camera: Option<ActiveCamera> = None;
-    let mut pose_session: Option<OrtPoseSession> = None;
 
     loop {
-        let (should_run, interval_ms, baseline) = {
+        let (should_monitor, should_preview, interval_ms, baseline) = {
             let mut st = lock.lock().unwrap();
-            while !st.stop_requested && !st.desired_active {
-                // Ensure hardware camera is strictly released when idle/paused/resting
-                drop(camera.take());
+            loop {
+                let now = Instant::now();
+                let preview_live = match st.preview_deadline {
+                    Some(deadline) if deadline > now => true,
+                    Some(_) => {
+                        st.preview_deadline = None;
+                        st.preview_frame_data_url = None;
+                        false
+                    }
+                    None => false,
+                };
+                if st.stop_requested {
+                    break;
+                }
+                if !st.calibration_active && (st.desired_active || preview_live) {
+                    break;
+                }
+                // Ensure hardware camera is strictly released when idle/paused/resting/calibrating.
+                if camera.take().is_some() || st.camera_held {
+                    st.camera_held = false;
+                    cvar.notify_all();
+                }
+                let drop_session = !st.desired_active && !preview_live && !st.calibration_active;
+                if drop_session {
+                    st.preview_frame_data_url = None;
+                    drop(st);
+                    *session_slot.lock().unwrap() = None;
+                    st = lock.lock().unwrap();
+                    let still_idle = !st.stop_requested
+                        && !st.desired_active
+                        && !st.calibration_active
+                        && st.preview_deadline.is_none_or(|d| d <= Instant::now());
+                    if !still_idle {
+                        continue;
+                    }
+                }
                 st = cvar.wait(st).unwrap();
             }
             if st.stop_requested {
                 break;
             }
-            (st.desired_active, st.interval_ms, st.baseline.clone())
+            let preview_live = st
+                .preview_deadline
+                .is_some_and(|deadline| deadline > Instant::now());
+            (
+                st.desired_active && !st.calibration_active,
+                preview_live && !st.calibration_active,
+                st.interval_ms,
+                st.baseline.clone(),
+            )
         };
 
-        if !should_run {
+        if !should_monitor && !should_preview {
             drop(camera.take());
+            let mut st = lock.lock().unwrap();
+            st.camera_held = false;
+            cvar.notify_all();
             continue;
         }
 
-        if is_on_low_battery() {
+        if should_monitor && !should_preview && is_on_low_battery() {
             drop(camera.take());
             let mut st = lock.lock().unwrap();
+            st.camera_held = false;
             st.tracker.current_status = "low_battery".into();
+            cvar.notify_all();
             let _ = cvar.wait_timeout(st, Duration::from_secs(10)).unwrap();
             continue;
         }
 
-        if pose_session.is_none() {
-            match OrtPoseSession::load(&data_dir) {
-                Ok(sess) => pose_session = Some(sess),
-                Err(err) => {
-                    let mut st = lock.lock().unwrap();
-                    st.desired_active = false;
-                    st.last_error = Some(err);
-                    st.tracker.current_status = "missing_model".into();
-                    continue;
+        {
+            let load_err = {
+                let mut slot = session_slot.lock().unwrap();
+                if slot.is_none() {
+                    match OrtPoseSession::load(&data_dir) {
+                        Ok(sess) => {
+                            *slot = Some(sess);
+                            None
+                        }
+                        Err(err) => Some(err),
+                    }
+                } else {
+                    None
                 }
+            };
+            if let Some(err) = load_err {
+                let mut st = lock.lock().unwrap();
+                if should_preview {
+                    st.preview_deadline = None;
+                }
+                if should_monitor {
+                    st.desired_active = false;
+                    st.tracker.current_status = "missing_model".into();
+                }
+                st.last_error = Some(err);
+                cvar.notify_all();
+                continue;
             }
         }
 
         if camera.is_none() {
+            {
+                let mut st = lock.lock().unwrap();
+                let preview_live = st
+                    .preview_deadline
+                    .is_some_and(|deadline| deadline > Instant::now());
+                if st.calibration_active
+                    || st.stop_requested
+                    || (!st.desired_active && !preview_live)
+                {
+                    continue;
+                }
+                st.camera_held = true;
+            }
             match ActiveCamera::open(3) {
-                Ok(cam) => camera = Some(cam),
+                Ok(cam) => {
+                    camera = Some(cam);
+                    let mut st = lock.lock().unwrap();
+                    st.last_error = None;
+                    cvar.notify_all();
+                }
                 Err(err) => {
                     let mut st = lock.lock().unwrap();
-                    st.desired_active = false;
+                    st.camera_held = false;
+                    if should_preview {
+                        st.preview_deadline = None;
+                    }
+                    if should_monitor {
+                        st.desired_active = false;
+                        st.tracker.current_status = "no_camera".into();
+                    }
                     st.last_error = Some(err);
-                    st.tracker.current_status = "no_camera".into();
+                    cvar.notify_all();
                     continue;
                 }
             }
         }
 
-        let frame_res = if let (Some(cam), Some(sess), Some(base)) =
-            (camera.as_mut(), pose_session.as_mut(), baseline.as_ref())
-        {
+        let frame_res = if let Some(cam) = camera.as_mut() {
             match cam.capture_rgb() {
                 Ok((rgb, w, h)) => {
+                    let preview_url = if should_preview {
+                        encode_rgb_bmp_data_url(&rgb, w, h)
+                    } else {
+                        None
+                    };
                     let (inp, px, py, sw, sh) = letterbox_rgb_192(&rgb, w, h);
-                    sess.infer(&inp, px, py, sw, sh)
-                        .map(|kp| evaluate_keypoints(base, &kp))
+                    let infer_res = {
+                        let mut slot = session_slot.lock().unwrap();
+                        match slot.as_mut() {
+                            Some(sess) => sess.infer(&inp, px, py, sw, sh),
+                            None => Err("坐姿推理会话未加载".into()),
+                        }
+                    };
+                    infer_res.map(|kp| {
+                        let sample = build_pose_sample(kp.clone(), &rgb, baseline.as_ref());
+                        let kind = baseline
+                            .as_ref()
+                            .map(|base| evaluate_keypoints(base, &kp));
+                        (sample, kind, preview_url)
+                    })
                 }
                 Err(err) => Err(err),
             }
@@ -1163,25 +1626,51 @@ fn worker_loop(data_dir: PathBuf, shared: Arc<(Mutex<WorkerState>, Condvar)>) {
 
         {
             let mut st = lock.lock().unwrap();
-            if st.desired_active && !st.stop_requested {
+            let now = Instant::now();
+            let preview_still_live = st.preview_deadline.is_some_and(|d| d > now);
+            if !st.calibration_active && !st.stop_requested {
                 match frame_res {
-                    Ok(kind) => {
+                    Ok((sample, kind_opt, preview_url)) => {
                         st.last_error = None;
-                        st.tracker.record_sample(kind, Instant::now());
+                        if preview_still_live {
+                            st.preview_sample = Some(sample);
+                            if preview_url.is_some() {
+                                st.preview_frame_data_url = preview_url;
+                            }
+                        } else {
+                            st.preview_frame_data_url = None;
+                        }
+                        if st.desired_active {
+                            if let Some(kind) = kind_opt {
+                                st.tracker.record_sample(kind, now);
+                            }
+                        }
                     }
                     Err(err) => {
                         st.last_error = Some(err);
+                        st.preview_frame_data_url = None;
                         drop(camera.take());
+                        st.camera_held = false;
+                        cvar.notify_all();
                     }
                 }
             }
-            if st.desired_active && !st.stop_requested {
-                let _ = cvar.wait_timeout(st, Duration::from_millis(interval_ms)).unwrap();
+            if !st.calibration_active && !st.stop_requested {
+                let preview_live = st.preview_deadline.is_some_and(|d| d > Instant::now());
+                if st.desired_active || preview_live {
+                    let wait_ms = if preview_live { 380 } else { interval_ms };
+                    let _ = cvar.wait_timeout(st, Duration::from_millis(wait_ms)).unwrap();
+                }
             }
         }
     }
 
     drop(camera.take());
+    let mut st = lock.lock().unwrap();
+    st.camera_held = false;
+    cvar.notify_all();
+    drop(st);
+    *session_slot.lock().unwrap() = None;
 }
 
 #[cfg(test)]
@@ -1303,6 +1792,67 @@ mod tests {
     }
 
     #[test]
+    fn bmp_data_url_encodes_top_down_bgr_with_padding() {
+        // 3x2 RGB frame (row stride = 12 bytes with 3 bytes padding)
+        let rgb = vec![
+            255, 0, 0, 0, 255, 0, 0, 0, 255, // top row: R, G, B
+            10, 20, 30, 40, 50, 60, 70, 80, 90, // bottom row
+        ];
+        let url = encode_rgb_bmp_data_url(&rgb, 3, 2).expect("bmp url");
+        assert!(url.starts_with("data:image/bmp;base64,"));
+        let b64 = url.trim_start_matches("data:image/bmp;base64,");
+        // 54-byte header + 2 * 12-byte padded rows = 78 bytes -> 104 base64 chars;
+        // bytes [0x42, 0x4d, 0x4e] ("BM" + size 78) encode to prefix "Qk1O".
+        assert_eq!(b64.len(), 104);
+        assert!(b64.starts_with("Qk1O"));
+    }
+
+    #[test]
+    fn pose_sample_diagnostics_cover_dark_undetected_and_ready_states() {
+        let dark = vec![5u8; 32 * 24 * 3];
+        let dark_sample = build_pose_sample(vec![[0.0, 0.0, 0.05]; 17], &dark, None);
+        assert!(dark_sample.luma_avg < 18.0);
+        assert!(!dark_sample.detected);
+        assert!(dark_sample
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("画面过暗"));
+
+        let lit = vec![140u8; 32 * 24 * 3];
+        let undetected = build_pose_sample(vec![[0.0, 0.0, 0.05]; 17], &lit, None);
+        assert!(!undetected.detected);
+        assert!(undetected
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("未检测到清晰人脸"));
+
+        let mut face_only = vec![[0.0, 0.0, 0.05]; 17];
+        face_only[0] = [0.42, 0.50, 0.9];
+        face_only[1] = [0.37, 0.46, 0.9];
+        face_only[2] = [0.37, 0.54, 0.9];
+        let face_sample = build_pose_sample(face_only, &lit, None);
+        assert!(face_sample.detected);
+        assert!(face_sample.face_score > 0.8);
+        assert!(face_sample.shoulder_score < 0.2);
+        assert!(face_sample
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("双肩"));
+
+        let full_sample = build_pose_sample(upright_pose(), &lit, None);
+        assert!(full_sample.detected);
+        assert!(full_sample.shoulder_score > 0.7);
+        assert!(full_sample
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("随时可以开始定标"));
+    }
+
+    #[test]
     #[ignore]
     fn real_ort_movenet_smoke_test() {
         let dir = std::env::temp_dir().join("lumina-ort-smoke");
@@ -1315,5 +1865,42 @@ mod tests {
         let kp = sess.infer(&inp, px, py, sw, sh).expect("infer 17 keypoints");
         assert_eq!(kp.len(), 17);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_camera_and_pose_smoke_test() {
+        let dir = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".config/LuminaDesk"))
+            .unwrap();
+        println!("resolve_ort_library: {:?}", resolve_ort_library(&dir));
+        println!("find_capture_camera: {:?}", find_capture_camera());
+        let mut cam = ActiveCamera::open(3).expect("open camera");
+        println!(
+            "opened {} {}x{} fourcc={:?}",
+            cam._device_path,
+            cam.width,
+            cam.height,
+            String::from_utf8_lossy(&cam.fourcc)
+        );
+        let (rgb, w, h) = cam.capture_rgb().expect("capture_rgb");
+        println!("captured {}x{} rgb bytes={}", w, h, rgb.len());
+        let avg: f64 = rgb.iter().step_by(37).map(|&b| b as f64).sum::<f64>()
+            / rgb.iter().step_by(37).count().max(1) as f64;
+        let min_v = rgb.iter().copied().min().unwrap_or(0);
+        let max_v = rgb.iter().copied().max().unwrap_or(0);
+        let r_avg = rgb.iter().step_by(3).map(|&b| b as f64).sum::<f64>() / (w * h) as f64;
+        let g_avg = rgb.iter().skip(1).step_by(3).map(|&b| b as f64).sum::<f64>() / (w * h) as f64;
+        let b_avg = rgb.iter().skip(2).step_by(3).map(|&b| b as f64).sum::<f64>() / (w * h) as f64;
+        println!("avg_rgb={avg:.1} min={min_v} max={max_v} R={r_avg:.1} G={g_avg:.1} B={b_avg:.1}");
+        drop(cam);
+        let mut sess = OrtPoseSession::load(&dir).expect("load MoveNet session");
+        println!(
+            "model input: name={} ty={:?} nchw={}",
+            sess.input_name, sess.input_ty, sess.nchw
+        );
+        let (inp, px, py, sw, sh) = letterbox_rgb_192(&rgb, w, h);
+        let kp = sess.infer(&inp, px, py, sw, sh).expect("infer");
+        println!("kp={:?}", kp);
     }
 }
