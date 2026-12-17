@@ -5,10 +5,12 @@ export function RecoveryPrompt({
   recovery,
   onSave,
   onDiscard,
+  busy,
 }: {
   recovery: RecoveryRecord;
   onSave: () => void;
   onDiscard: () => void;
+  busy: boolean;
 }) {
   const scene = sceneById(recovery.meta.scene as never);
   const minutes = Math.max(1, Math.round(recovery.summary.elapsedSec / 60));
@@ -31,12 +33,12 @@ export function RecoveryPrompt({
           </span>
           <div>
             <span className="eyebrow">UNFINISHED SESSION</span>
-            <h2>检测到未完成的专注</h2>
+            <h2>{recovery.finishing ? "检测到待保存的专注" : "检测到未完成的专注"}</h2>
           </div>
         </div>
 
         <p className="recovery-copy">
-          上次退出时，你已经专注了 <b>{formatMinutes(minutes)}</b>。是否合并保存并生成本轮复盘？
+          这段记录包含 <b>{formatMinutes(minutes)}</b> 专注。是否保存并生成本轮复盘？
         </p>
 
         <div className="recovery-metrics">
@@ -61,15 +63,15 @@ export function RecoveryPrompt({
 
         <div className="recovery-note">
           <Icon name="shield" size={13} />
-          记录来自本机快照；不会上传，也不会包含任何字符内容。
+          本机快照不含键入的字符。保存后，只有启用了结束自动同步的统计记录会参与同步。
         </div>
 
         <div className="recovery-actions">
-          <button type="button" className="primary-btn" onClick={onSave}>
-            保存并查看复盘
+          <button type="button" className="primary-btn" onClick={onSave} disabled={busy}>
+            {busy ? "处理中…" : "保存并查看复盘"}
             <Icon name="arrow-right" size={15} />
           </button>
-          <button type="button" className="text-btn" onClick={onDiscard}>
+          <button type="button" className="text-btn" onClick={onDiscard} disabled={busy}>
             丢弃这段记录
           </button>
         </div>

@@ -75,7 +75,9 @@ jobs:
       - name: Collect and verify release assets
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-        run: bash scripts/collect-release-assets.sh production "$RELEASE_VERSION" src-tauri/target/release/bundle "$RUNNER_TEMP/lumina-production"
+        run: |
+          bash scripts/collect-release-assets.sh production "$RELEASE_VERSION" src-tauri/target/release/bundle "$RUNNER_TEMP/lumina-production"
+          node scripts/release-notes.mjs "$RELEASE_VERSION" > "$RUNNER_TEMP/lumina-production/release-notes.md"
       - uses: actions/upload-artifact@v4
         with:
           name: lumina-production
@@ -102,10 +104,11 @@ jobs:
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           sha256sum -c SHA256SUMS
+          test -s release-notes.md
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "A release already exists for $RELEASE_TAG."
             exit 1
           fi
           gh release create "$RELEASE_TAG" --verify-tag \
-            --title "LuminaDesk $RELEASE_TAG" --generate-notes \
+            --title "LuminaDesk $RELEASE_TAG" --notes-file release-notes.md --latest \
             *.deb *.AppImage SHA256SUMS latest.json

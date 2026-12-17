@@ -3,8 +3,42 @@ use tauri::Context;
 
 const PRODUCTION_ID: &str = "com.luminadesk.desktop";
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EnvironmentKind {
+    Development,
+    Staging,
+    #[default]
+    Production,
+}
+
+impl EnvironmentKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Development => "development",
+            Self::Staging => "staging",
+            Self::Production => "production",
+        }
+    }
+
+    pub const fn dropbox_file(self) -> &'static str {
+        match self {
+            Self::Development => "/luminadesk-sync-dev.json",
+            Self::Staging => "/luminadesk-sync-staging.json",
+            Self::Production => "/luminadesk-sync.json",
+        }
+    }
+
+    pub const fn dropbox_folder_name(self) -> &'static str {
+        match self {
+            Self::Development => "LuminaDesk-Dev",
+            Self::Staging => "LuminaDesk-Staging",
+            Self::Production => "LuminaDesk",
+        }
+    }
+}
+
 pub struct Environment {
-    pub name: &'static str,
+    pub kind: EnvironmentKind,
     pub product_name: &'static str,
     folder: &'static str,
     pub database: &'static str,
@@ -21,21 +55,21 @@ impl Environment {
 
         let environment = match config.identifier.as_str() {
             "com.luminadesk.desktop.dev" => Self {
-                name: "development",
+                kind: EnvironmentKind::Development,
                 product_name: "LuminaDesk Dev",
                 folder: "LuminaDesk-Dev",
                 database: "luminadesk-dev.sqlite",
                 ghost_shortcut: "Alt+Shift+D",
             },
             "com.luminadesk.desktop.staging" => Self {
-                name: "staging",
+                kind: EnvironmentKind::Staging,
                 product_name: "LuminaDesk Staging",
                 folder: "LuminaDesk-Staging",
                 database: "luminadesk-staging.sqlite",
                 ghost_shortcut: "Alt+Shift+S",
             },
             PRODUCTION_ID => Self {
-                name: "production",
+                kind: EnvironmentKind::Production,
                 product_name: "LuminaDesk",
                 folder: "LuminaDesk",
                 database: "luminadesk.sqlite",
@@ -46,7 +80,7 @@ impl Environment {
 
         if let Some(expected) = option_env!("LUMINA_ENV") {
             assert_eq!(
-                expected, environment.name,
+                expected, environment.kind.name(),
                 "LUMINA_ENV must match the Tauri configuration identifier"
             );
         }

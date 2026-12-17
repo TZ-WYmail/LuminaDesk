@@ -284,6 +284,13 @@ export function Dashboard({
         syncConfig.hasAccessToken),
   );
 
+  const folderNeedsSetup = syncConfig?.mode === "dropbox_folder"
+    && syncConfig.folderV2SeedPresent === false;
+  const syncNeedsAttention = Boolean(syncConfig?.targetIssue || syncConfig?.lastSyncStatus?.startsWith("同步失败"));
+  const syncReady = syncConfig?.enabled && syncConnected && !folderNeedsSetup && !syncNeedsAttention;
+  const syncLabel = folderNeedsSetup ? "目录待升级" : syncNeedsAttention ? "同步待检查"
+    : syncReady ? "Dropbox 已连" : "数据同步";
+
   const presets = [25, 50, 90];
 
   return (
@@ -340,12 +347,14 @@ export function Dashboard({
           )}
           <button
             type="button"
-            className={`sync-pill-btn ${syncConfig?.enabled && syncConnected ? "is-synced" : ""}`}
+            className={`sync-pill-btn ${syncReady ? "is-synced" : ""}`}
             onClick={onOpenSync}
-            title="Dropbox 学习数据同步（不含视频数据）"
+            title={folderNeedsSetup ? "请在 Dropbox 设置中确认 V2 迁移，或等待其他设备的迁移起点同步完成"
+              : syncNeedsAttention ? syncConfig?.targetIssue || syncConfig?.lastSyncStatus || "检查同步设置"
+              : "Dropbox 学习数据同步（不含视频数据）"}
           >
             <Icon name="cloud" size={14} />
-            <span>{syncConfig?.enabled && syncConnected ? "Dropbox 已连" : "数据同步"}</span>
+            <span>{syncLabel}</span>
           </button>
           <button
             className="icon-btn icon-btn--badge"
@@ -721,6 +730,7 @@ export function Dashboard({
                       type="button"
                       className="ghost-btn"
                       onClick={onTogglePause}
+                      disabled={desktopState?.finishSaveFailed}
                     >
                       <Icon
                         name={desktopState?.paused ? "play" : "pause"}
@@ -736,7 +746,7 @@ export function Dashboard({
                       onClick={onFinishFocus}
                     >
                       <Icon name="stop" size={13} />
-                      结束并复盘
+                      {desktopState?.finishSaveFailed ? "重试保存" : "结束并复盘"}
                     </button>
                   )}
                   {onCancelFocus && (
@@ -751,8 +761,10 @@ export function Dashboard({
                   )}
                 </div>
               </div>
-              <p className="start-hint">
-                你可以在专注期间随时浏览热力图、今日频率图与待办日程
+              <p className="start-hint" role={desktopState?.finishSaveFailed ? "status" : undefined}>
+                {desktopState?.finishSaveFailed
+                  ? "专注未保存。请检查本地磁盘后重试。"
+                  : "你可以在专注期间随时浏览热力图、今日频率图与待办日程"}
               </p>
             </>
           ) : (

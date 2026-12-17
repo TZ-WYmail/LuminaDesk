@@ -22,7 +22,7 @@ declare global {
       onGhostToggle: (callback: () => void) => void;
       offGhostToggle: () => void;
       copyText: (text: string) => Promise<boolean>;
-      getAppInfo: () => Promise<{ mode: "production" | "review"; version: string; platform: string }>;
+      getAppInfo: () => Promise<{ mode: NativeAppEnvironment | "review"; version: string; platform: string }>;
       startTelemetry: (meta: {
         scene: string;
         plannedSec: number;
@@ -76,13 +76,15 @@ declare global {
       onAdaptiveTheme?: (callback: (theme: AdaptiveTheme) => void) => () => void;
       onFocusState?: (callback: (state: DesktopState) => void) => () => void;
       onFocusFinished?: (callback: (payload: FinishedSessionPayload) => void) => () => void;
+      onFocusVideoReady?: (callback: (payload: FinishedSessionPayload) => void) => () => void;
       onRestFinished?: (callback: () => void) => () => void;
       onSessionsUpdated?: (callback: () => void) => () => void;
       onRecoveryUpdated?: (callback: () => void) => () => void;
       onSettingsUpdated?: (callback: (settings: Record<string, unknown>) => void) => () => void;
       onMainNavigate?: (callback: (view: string) => void) => () => void;
       getRecovery: () => Promise<RecoveryRecord | null>;
-      clearRecovery: () => Promise<boolean>;
+      saveRecovery?: (startedAt: number) => Promise<FinishedSessionPayload | null>;
+      clearRecovery: (startedAt: number) => Promise<boolean>;
       listSessions: () => Promise<Array<Record<string, unknown>>>;
       saveSession: (session: unknown) => Promise<boolean>;
       listTodos?: () => Promise<Array<Record<string, unknown>>>;
@@ -100,6 +102,7 @@ declare global {
       startDropboxAuth?: (appKey: string, openBrowser?: boolean) => Promise<PkceStartResult>;
       finishDropboxAuth?: (code: string, verifier?: string) => Promise<SyncConfigPublic>;
       syncNow?: () => Promise<SyncResult>;
+      migrateDropboxFolder?: (expectedFolder: string) => Promise<SyncResult>;
       onSyncUpdated?: (callback: (config: SyncConfigPublic) => void) => () => void;
       openExternalUrl?: (url: string) => Promise<boolean>;
     };
@@ -213,7 +216,14 @@ declare global {
     posterDataUrl?: string | null;
   }
 
+  type NativeAppEnvironment = "development" | "staging" | "production";
+
   interface SyncConfigPublic {
+    environment: NativeAppEnvironment | "preview";
+    defaultRemotePath: string;
+    defaultLocalFolder: string;
+    targetIssue?: string | null;
+    folderV2SeedPresent?: boolean | null;
     enabled: boolean;
     mode: "dropbox_api" | "dropbox_folder" | string;
     appKey: string;
@@ -344,6 +354,7 @@ declare global {
     postureReason?: string | null;
     postureAlertsCount?: number;
     latestFinished: FinishedSessionPayload | null;
+    finishSaveFailed?: boolean;
   }
 
   interface TelemetrySnapshot {
@@ -363,6 +374,7 @@ declare global {
     version: number;
     startedAt: number;
     updatedAt: number;
+    finishing?: boolean;
     meta: {
       scene: string;
       plannedSec: number;

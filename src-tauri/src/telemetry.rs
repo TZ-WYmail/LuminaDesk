@@ -1,10 +1,11 @@
 use rdev::{Event, EventType, Key};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_EVENTS: usize = 8192;
-const MAX_SAMPLES: usize = 2400;
+const DRIFT_BASELINE_SEC: u64 = 300;
+const DRIFT_RECENT_SEC: u64 = 180;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EventKind {
@@ -24,7 +25,7 @@ struct RhythmSample {
     cpm: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub active: bool,
@@ -39,7 +40,7 @@ pub struct Snapshot {
     pub wheel_count: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
     #[serde(flatten)]
@@ -63,6 +64,8 @@ pub struct Telemetry {
     events: VecDeque<EventRecord>,
     samples: VecDeque<RhythmSample>,
     last_sample_sec: Option<u64>,
+    baseline_kpm_sum: u64,
+    baseline_sample_count: usize,
     keys: u64,
     typing: u64,
     deletes: u64,
@@ -98,6 +101,8 @@ impl Telemetry {
         self.events.clear();
         self.samples.clear();
         self.last_sample_sec = None;
+        self.baseline_kpm_sum = 0;
+        self.baseline_sample_count = 0;
         self.minute_keys.clear();
         self.minute_clicks.clear();
         self.pressed.clear();
@@ -189,52 +194,49 @@ impl Telemetry {
             return;
         }
         let snapshot = self.snapshot();
-        if self.last_sample_sec == Some(snapshot.elapsed_sec) {
+        self.record_rhythm_sample(snapshot.elapsed_sec, snapshot.kpm, snapshot.cpm);
+    }
+
+    fn record_rhythm_sample(&mut self, elapsed_sec: u64, kpm: u64, cpm: u64) {
+        if self.last_sample_sec == Some(elapsed_sec) {
             return;
         }
-        self.last_sample_sec = Some(snapshot.elapsed_sec);
-        self.samples.push_back(RhythmSample {
-            elapsed_sec: snapshot.elapsed_sec,
-            kpm: snapshot.kpm,
-            cpm: snapshot.cpm,
-        });
-        if self.samples.len() > MAX_SAMPLES {
+        self.last_sample_sec = Some(elapsed_sec);
+        if elapsed_sec <= DRIFT_BASELINE_SEC {
+            self.baseline_kpm_sum += kpm;
+            self.baseline_sample_count += 1;
+        }
+        let recent_start = elapsed_sec.saturating_sub(DRIFT_RECENT_SEC);
+        while self.samples.front().is_some_and(|sample| sample.elapsed_sec < recent_start) {
             self.samples.pop_front();
         }
+        self.samples.push_back(RhythmSample { elapsed_sec, kpm, cpm });
     }
 
     pub fn check_drift(&self) -> bool {
-        if !self.active || self.paused {
+        self.active && !self.paused && self.has_drift_at(self.elapsed_sec())
+    }
+
+    fn has_drift_at(&self, elapsed_sec: u64) -> bool {
+        if elapsed_sec < DRIFT_BASELINE_SEC || self.baseline_sample_count < 30 {
             return false;
         }
-        let elapsed = self.elapsed_sec();
-        if elapsed < 300 {
-            return false;
-        }
-        let recent_start = elapsed.saturating_sub(180);
-        let mut baseline_sum = 0u64;
-        let mut baseline_count = 0usize;
+        let recent_start = elapsed_sec.saturating_sub(DRIFT_RECENT_SEC);
         let mut recent_kpm_sum = 0u64;
         let mut recent_cpm_sum = 0u64;
         let mut recent_count = 0usize;
-
-        for sample in &self.samples {
-            if sample.elapsed_sec <= 300 {
-                baseline_sum += sample.kpm;
-                baseline_count += 1;
+        for sample in self.samples.iter().rev() {
+            if sample.elapsed_sec < recent_start {
+                break;
             }
-            if sample.elapsed_sec >= recent_start {
-                recent_kpm_sum += sample.kpm;
-                recent_cpm_sum += sample.cpm;
-                recent_count += 1;
-            }
+            recent_kpm_sum += sample.kpm;
+            recent_cpm_sum += sample.cpm;
+            recent_count += 1;
         }
-
-        if baseline_count < 30 || recent_count < 60 {
+        if recent_count < 60 {
             return false;
         }
-
-        let baseline = baseline_sum as f64 / baseline_count as f64;
+        let baseline = self.baseline_kpm_sum as f64 / self.baseline_sample_count as f64;
         let recent_kpm = recent_kpm_sum as f64 / recent_count as f64;
         let recent_cpm = recent_cpm_sum as f64 / recent_count as f64;
 
@@ -406,4 +408,54 @@ fn is_navigation(key: &Key) -> bool {
             | Key::F11
             | Key::F12
     )
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_focus_uses_first_five_minutes_after_they_leave_the_recent_window() {
+        for minutes in [45, 60, 90] {
+            let end = minutes * 60;
+            let mut telemetry = Telemetry::new();
+            for elapsed in 0..=end {
+                let kpm = if elapsed < end - DRIFT_RECENT_SEC { 80 } else { 2 };
+                telemetry.record_rhythm_sample(elapsed, kpm, 0);
+            }
+            assert_eq!(telemetry.baseline_sample_count, 301);
+            assert_eq!(telemetry.samples.len(), 181);
+            assert!(telemetry.has_drift_at(end), "missing drift after {minutes} minutes");
+        }
+    }
+
+    #[test]
+    fn sustained_input_and_sparse_recent_samples_do_not_trigger_drift() {
+        let mut telemetry = Telemetry::new();
+        for elapsed in 0..=90 * 60 {
+            telemetry.record_rhythm_sample(elapsed, 80, 0);
+        }
+        assert!(!telemetry.has_drift_at(90 * 60));
+        telemetry.record_rhythm_sample(100 * 60, 0, 0);
+        assert!(!telemetry.has_drift_at(100 * 60));
+    }
+
+    #[test]
+    fn fresh_session_resets_baseline_and_paused_samples_do_not_count() {
+        let mut telemetry = Telemetry::new();
+        telemetry.start();
+        telemetry.record_rhythm_sample(0, 80, 0);
+        telemetry.record_rhythm_sample(0, 80, 0);
+        assert_eq!(telemetry.baseline_sample_count, 1);
+        telemetry.pause();
+        telemetry.record_sample();
+        assert_eq!(telemetry.baseline_sample_count, 1);
+        assert!(!telemetry.check_drift());
+        telemetry.stop();
+        telemetry.start();
+        assert_eq!(telemetry.baseline_sample_count, 0);
+        assert_eq!(telemetry.baseline_kpm_sum, 0);
+        assert!(telemetry.samples.is_empty());
+    }
 }

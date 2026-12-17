@@ -78,7 +78,7 @@ export function installTauriBridge() {
     },
     getAppInfo: () =>
       invoke("get_app_info") as Promise<{
-        mode: "production" | "review";
+        mode: NativeAppEnvironment | "review";
         version: string;
         platform: string;
       }>,
@@ -160,6 +160,8 @@ export function installTauriBridge() {
     onFocusState: (callback) => listenEvent<DesktopState>("focus:state", callback),
     onFocusFinished: (callback) =>
       listenEvent<FinishedSessionPayload>("focus:finished", callback),
+    onFocusVideoReady: (callback) =>
+      listenEvent<FinishedSessionPayload>("focus:video-ready", callback),
     onRestFinished: (callback) => listenEvent<void>("rest:finished", () => callback()),
     onSessionsUpdated: (callback) =>
       listenEvent<void>("sessions:updated", () => callback()),
@@ -169,7 +171,9 @@ export function installTauriBridge() {
       listenEvent<Record<string, unknown>>("settings:updated", callback),
     onMainNavigate: (callback) => listenEvent<string>("main:navigate", callback),
     getRecovery: () => invoke("get_recovery") as Promise<RecoveryRecord | null>,
-    clearRecovery: () => invoke("clear_recovery") as Promise<boolean>,
+    saveRecovery: (startedAt) =>
+      invoke("save_recovery", { startedAt }) as Promise<FinishedSessionPayload | null>,
+    clearRecovery: (startedAt) => invoke("clear_recovery", { startedAt }) as Promise<boolean>,
     listSessions: () => invoke("list_sessions") as Promise<Array<Record<string, unknown>>>,
     saveSession: (session) => invoke("save_session", { session }) as Promise<boolean>,
     listTodos: () => invoke("list_todos") as Promise<Array<Record<string, unknown>>>,
@@ -196,6 +200,8 @@ export function installTauriBridge() {
         ...(verifier ? { verifier } : {}),
       }) as Promise<SyncConfigPublic>,
     syncNow: () => invoke("sync_now") as Promise<SyncResult>,
+    migrateDropboxFolder: (expectedFolder) =>
+      invoke("migrate_dropbox_folder", { expectedFolder }) as Promise<SyncResult>,
     onSyncUpdated: (callback) => listenEvent<SyncConfigPublic>("sync:updated", callback),
     openExternalUrl: (url) => invoke("open_external_url", { url }) as Promise<boolean>,
   };

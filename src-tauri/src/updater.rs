@@ -1,4 +1,4 @@
-use crate::sync;
+use crate::{environment::EnvironmentKind, sync};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -161,14 +161,98 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-pub fn check_for_update() -> Result<AppUpdateInfo, String> {
+enum UpdateChannel {
+    Production(String),
+    StagingFixture(String),
+    Disabled,
+}
+
+fn update_channel(
+    environment: EnvironmentKind,
+    production_override: Option<&str>,
+    staging_fixture: Option<&str>,
+) -> Result<UpdateChannel, String> {
+    match environment {
+        EnvironmentKind::Production => Ok(UpdateChannel::Production(
+            production_override
+                .filter(|url| !url.trim().is_empty())
+                .unwrap_or(GITHUB_LATEST_RELEASE_API)
+                .to_string(),
+        )),
+        EnvironmentKind::Development => Ok(UpdateChannel::Disabled),
+        EnvironmentKind::Staging => {
+            let Some(url) = staging_fixture.map(str::trim).filter(|url| !url.is_empty()) else {
+                return Ok(UpdateChannel::Disabled);
+            };
+            let local_http = url.strip_prefix("http://127.0.0.1:")
+                .and_then(|tail| tail.split_once('/'))
+                .filter(|(port, path)| {
+                    !port.is_empty()
+                        && port.bytes().all(|byte| byte.is_ascii_digit())
+                        && port.parse::<u16>().is_ok_and(|port| port > 0)
+                        && !path.is_empty()
+                        && path.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+                });
+            if local_http.is_none() {
+                return Err("验收更新测试源必须为 http://127.0.0.1:PORT/文件，不允许代理、重定向或远端地址".into());
+            }
+            Ok(UpdateChannel::StagingFixture(url.into()))
+        }
+    }
+}
+
+fn empty_update_info(message: String) -> AppUpdateInfo {
+    AppUpdateInfo {
+        current_version: env!("CARGO_PKG_VERSION").into(),
+        latest_version: None,
+        has_update: false,
+        install_kind: detect_install_kind().into(),
+        asset_name: None,
+        asset_url: None,
+        asset_size: None,
+        sha256_url: None,
+        release_notes: None,
+        html_url: None,
+        published_at: None,
+        status_message: message,
+    }
+}
+
+fn check_staging_fixture(url: &str) -> Result<AppUpdateInfo, String> {
+    // Never reuse the desktop proxy resolver, and never follow redirects.
+    let output = Command::new("curl")
+        .args(["-q", "-sS", "--noproxy", "*", "--proto", "=http", "--connect-timeout", "2",
+            "--max-time", "5", "--max-filesize", "1048576", "-w", "\n%{http_code}", url])
+        .output()
+        .map_err(|error| format!("无法向本机验收源发起检查: {error}"))?;
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let (body, status) = raw.rsplit_once('\n').unwrap_or(("", ""));
+    if !output.status.success() || status.trim() != "200" {
+        return Err("验收更新测试源未返回 HTTP 200".into());
+    }
+    let release: GhRelease = serde_json::from_str(body)
+        .map_err(|error| format!("无法解析验收版本元数据: {error}"))?;
+    let latest = release.tag_name.trim().trim_start_matches('v');
+    if parse_semver(latest).is_none() {
+        return Err("验收更新测试源返回了无效版本号".into());
+    }
+    let mut info = empty_update_info(format!("验收源版本 v{latest}（仅验证元数据，不安装）"));
+    info.latest_version = Some(latest.into());
+    info.published_at = release.published_at;
+    // No install links, notes, or updater actions from an unsigned fixture.
+    Ok(info)
+}
+
+fn check_selected_channel(channel: UpdateChannel) -> Result<AppUpdateInfo, String> {
+    let api_url = match channel {
+        UpdateChannel::Disabled => return Ok(empty_update_info(
+            "开发或验收环境未配置本机测试源，不检查正式版更新".into(),
+        )),
+        UpdateChannel::StagingFixture(url) => return check_staging_fixture(&url),
+        UpdateChannel::Production(url) => url,
+    };
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let install_kind = detect_install_kind().to_string();
-
-    let api_url = std::env::var("LUMINA_UPDATE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| GITHUB_LATEST_RELEASE_API.to_string());
 
     let output = sync::proxy_curl(&api_url, "15")?
         .args([
@@ -271,6 +355,13 @@ pub fn check_for_update() -> Result<AppUpdateInfo, String> {
     })
 }
 
+pub fn check_for_update(environment: EnvironmentKind) -> Result<AppUpdateInfo, String> {
+    let production_override = std::env::var("LUMINA_UPDATE_URL").ok();
+    let staging_fixture = std::env::var("LUMINA_STAGING_UPDATE_URL").ok();
+    check_selected_channel(update_channel(environment, production_override.as_deref(), staging_fixture.as_deref())?)
+}
+
+
 fn spawn_delayed_relaunch(executable: &Path) {
     // Run in a detached process group and wait long enough for quit_application() to exit
     // cleanly and release the tauri-plugin-single-instance socket before starting the new binary.
@@ -305,11 +396,15 @@ fn cleanup_stale_update_files(updates_dir: &Path, keep_name: &str) {
 }
 
 pub fn download_and_install_update(
+    environment: EnvironmentKind,
     data_dir: &Path,
     asset_name: &str,
     asset_url: &str,
     sha256_url: &str,
 ) -> Result<AppUpdateInstallResult, String> {
+    if environment != EnvironmentKind::Production {
+        return Err("开发和验收环境不允许应用内安装更新，请使用独立构建产物".into());
+    }
     if asset_name.contains(['/', '\\']) || asset_name.is_empty() {
         return Err("更新文件名无效".into());
     }
@@ -437,6 +532,89 @@ pub fn download_and_install_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_production_can_use_the_formal_channel_and_install() {
+        use EnvironmentKind::*;
+        match update_channel(Production, None, None).unwrap() {
+            UpdateChannel::Production(url) => assert_eq!(url, GITHUB_LATEST_RELEASE_API),
+            _ => panic!("production must keep its existing default"),
+        }
+        assert!(matches!(
+            update_channel(Production, Some("https://test.invalid/fixture"), None).unwrap(),
+            UpdateChannel::Production(url) if url == "https://test.invalid/fixture"
+        ));
+        for environment in [Development, Staging] {
+            let channel = update_channel(environment, Some(GITHUB_LATEST_RELEASE_API), None).unwrap();
+            assert!(matches!(channel, UpdateChannel::Disabled));
+            let info = check_selected_channel(channel).unwrap();
+            assert!(!info.has_update && info.asset_url.is_none() && info.html_url.is_none());
+            let error = download_and_install_update(
+                environment, Path::new("/dev/null"), "LuminaDesk.AppImage",
+                "https://github.com/TZ-WYmail/LuminaDesk/releases/download/test/LuminaDesk.AppImage",
+                "https://github.com/TZ-WYmail/LuminaDesk/releases/download/test/SHA256SUMS",
+            ).unwrap_err();
+            assert!(error.contains("不允许应用内安装"));
+        }
+        for invalid in [
+            GITHUB_LATEST_RELEASE_API,
+            "http://localhost:4321/fixture.json",
+            "http://127.0.0.1:4321@example.invalid/fixture.json",
+            "http://127.0.0.1:99999/fixture.json",
+            "http://127.0.0.1:4321/fixture.json?unsafe=1",
+        ] {
+            assert!(update_channel(Staging, None, Some(invalid)).is_err(), "{invalid}");
+        }
+    }
+
+    fn serve_fixture(response: String) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/fixture.json", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let start = Instant::now();
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        let mut request = [0u8; 4096];
+                        let size = stream.read(&mut request).unwrap();
+                        assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /fixture.json "));
+                        stream.write_all(response.as_bytes()).unwrap();
+                        return;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(5) =>
+                        std::thread::sleep(Duration::from_millis(5)),
+                    Err(error) => panic!("test fixture was not reached: {error}"),
+                }
+            }
+        });
+        (endpoint, server)
+    }
+
+    #[test]
+    fn staging_uses_only_loopback_fixture_and_does_not_return_install_assets() {
+        let body = r#"{"tag_name":"v99.0.0","html_url":"https://example.invalid","assets":[{"name":"LuminaDesk.AppImage","browser_download_url":"https://github.com/TZ-WYmail/LuminaDesk/releases/download/test/LuminaDesk.AppImage","size":10}]}"#;
+        let (endpoint, server) = serve_fixture(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+        ));
+        let channel = update_channel(EnvironmentKind::Staging, Some(GITHUB_LATEST_RELEASE_API), Some(&endpoint)).unwrap();
+        let info = check_selected_channel(channel).unwrap();
+        server.join().unwrap();
+        assert_eq!(info.latest_version.as_deref(), Some("99.0.0"));
+        assert!(!info.has_update);
+        assert!(info.asset_url.is_none() && info.sha256_url.is_none() && info.html_url.is_none());
+
+        let (endpoint, server) = serve_fixture(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/not-a-fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        );
+        let channel = update_channel(EnvironmentKind::Staging, None, Some(&endpoint)).unwrap();
+        assert!(check_selected_channel(channel).unwrap_err().contains("未返回 HTTP 200"));
+        server.join().unwrap();
+    }
 
     #[test]
     fn compares_semver_and_prereleases_accurately() {

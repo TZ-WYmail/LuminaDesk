@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -524,7 +524,8 @@ pub fn merge_sync_data(
                 params![&remote.id],
                 |row| row.get(0),
             )
-            .ok();
+            .optional()
+            .map_err(|error| error.to_string())?;
 
         let should_apply = match local_updated {
             None => true,
@@ -542,19 +543,21 @@ pub fn merge_sync_data(
 
     let mut todo_changes = 0usize;
     for remote in remote_todos {
-        if remote.title.trim().is_empty() {
+        if remote.title.trim().is_empty() || remote.id.trim().is_empty() {
             continue;
         }
-        let local_updated: Option<i64> = tx
+        let local_status: Option<(i64, bool)> = tx
             .query_row(
-                "SELECT updated_at FROM todos WHERE id = ?1",
-                params![&remote.id],
-                |row| row.get(0),
+                "SELECT updated_at, deleted FROM todos WHERE id = ?1",
+                params![remote.id.trim()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .ok();
-        let should_apply = match local_updated {
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let should_apply = match local_status {
             None => true,
-            Some(local_ts) => remote.updated_at > local_ts,
+            Some((local_ts, deleted)) => remote.updated_at > local_ts
+                || (remote.updated_at == local_ts && remote.deleted && !deleted),
         };
         if should_apply {
             upsert_todo(&tx, remote)?;

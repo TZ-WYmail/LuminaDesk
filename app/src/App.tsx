@@ -191,10 +191,13 @@ export default function App() {
   );
   const [remoteTodos, setRemoteTodos] = useState<TodoItem[]>([]);
   const [syncConfig, setSyncConfig] = useState<SyncConfigPublic | null>(null);
+  const [nativeEnvironment, setNativeEnvironment] = useState<NativeAppEnvironment | null>(null);
   const [desktopState, setDesktopState] = useState<DesktopState | null>(null);
   const [webFocusing, setWebFocusing] = useState<boolean>(initialView === "focus");
   const [adaptiveTheme, setAdaptiveTheme] = useState<AdaptiveTheme | null>(null);
   const [recovery, setRecovery] = useState<RecoveryRecord | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const recoveryBusyRef = useRef(false);
   const [view, setView] = useState<ViewState>(initialView);
   const [recap, setRecap] = useState<RecapData | null>(() =>
     initialView === "recap" ? createSampleRecap() : null,
@@ -306,9 +309,17 @@ export default function App() {
   ]);
 
   useEffect(() => {
+    let alive = true;
+    window.luminaDesktop?.getAppInfo()?.then(({ mode }) => {
+      if (alive && mode !== "review") setNativeEnvironment(mode);
+    }).catch(() => undefined);
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
     const checkUpdate = window.luminaDesktop?.checkAppUpdate;
     if (
-      !productionMode ||
+      nativeEnvironment !== "production" ||
       !checkUpdate ||
       !(settings.autoCheckUpdates ?? true) ||
       autoCheckedUpdateRef.current
@@ -334,7 +345,7 @@ export default function App() {
         .catch(() => undefined);
     }, 3500);
     return () => window.clearTimeout(timer);
-  }, [settings.autoCheckUpdates, showToast]);
+  }, [nativeEnvironment, settings.autoCheckUpdates, showToast]);
 
   useEffect(() => {
     const api = window.luminaDesktop;
@@ -403,8 +414,15 @@ export default function App() {
       const built = recapFromFinished(payload);
       latestRecapRef.current = built;
       setRecap(built);
-      void refreshRemoteSessions();
       setView((current) => (current === "focus" ? "recap" : current));
+    });
+    const unsubVideo = api.onFocusVideoReady?.((payload) => {
+      if (!alive) return;
+      const built = recapFromFinished(payload);
+      if (latestRecapRef.current?.sessionId === payload.session.id) {
+        latestRecapRef.current = built;
+      }
+      setRecap((current) => current?.sessionId === payload.session.id ? built : current);
     });
     const unsubRest = api.onRestFinished?.(() => {
       if (!alive) return;
@@ -449,6 +467,7 @@ export default function App() {
       alive = false;
       unsubState?.();
       unsubFinished?.();
+      unsubVideo?.();
       unsubRest?.();
       unsubSessions?.();
       unsubRecovery?.();
@@ -619,45 +638,39 @@ export default function App() {
     [refreshRemoteTodos, showToast],
   );
 
-  const saveRecovery = useCallback(() => {
-    if (!recovery) return;
-    const sceneId = recovery.meta.scene as SceneId;
-    const nextRecap = createLiveRecap(
-      recovery.summary.elapsedSec,
-      recovery.meta.plannedSec,
-      sceneId,
-      new Date(),
-      {
-        netInput: recovery.summary.netInput,
-        deleteRate: recovery.summary.deleteRate,
-        kpm: recovery.summary.kpm,
-        cpm: recovery.summary.cpm,
-        curve: recovery.summary.curve,
-      },
-    );
-    const session = createSessionFromRecap(nextRecap, sceneId);
-    const started = new Date(recovery.startedAt);
-    session.dateKey = dateKey(started);
-    session.start = `${String(started.getHours()).padStart(2, "0")}:${String(
-      started.getMinutes(),
-    ).padStart(2, "0")}`;
-    session.startedAt = recovery.startedAt;
-    setRemoteSessions((previous) => [...previous, session]);
-    window.luminaDesktop?.saveSession(session).catch(() => {
-      showToast("恢复记录保存失败 · 请检查本地数据库");
-    });
-    window.luminaDesktop?.clearRecovery();
-    setRecovery(null);
-    setRecap(nextRecap);
-    setView("recap");
-    showToast("未完成记录已合并 · 已生成本轮复盘");
-  }, [recovery, showToast]);
-
-  const discardRecovery = useCallback(() => {
-    window.luminaDesktop?.clearRecovery();
-    setRecovery(null);
-    showToast("已丢弃未完成的专注记录");
-  }, [showToast]);
+  const resolveRecovery = useCallback(async (action: "save" | "discard") => {
+    if (!recovery || recoveryBusyRef.current) return;
+    const api = window.luminaDesktop;
+    if (!api) return;
+    recoveryBusyRef.current = true;
+    setRecoveryBusy(true);
+    try {
+      if (action === "save") {
+        if (!api.saveRecovery) throw new Error("恢复命令不可用");
+        const payload = await api.saveRecovery(recovery.startedAt);
+        if (!payload) {
+          await refreshRecovery();
+          return;
+        }
+        const built = recapFromFinished(payload);
+        setRecovery(null);
+        setRecap(built);
+        setView("recap");
+        showToast("专注记录已保存 · 已生成本轮复盘");
+      } else {
+        await api.clearRecovery(recovery.startedAt);
+        setRecovery(null);
+        showToast("已丢弃未完成的专注记录");
+      }
+    } catch {
+      showToast(action === "save"
+        ? "恢复记录保存失败 · 快照未删除，可重试"
+        : "恢复快照未删除 · 请重试");
+    } finally {
+      recoveryBusyRef.current = false;
+      setRecoveryBusy(false);
+    }
+  }, [recovery, refreshRecovery, showToast]);
 
   const handleFinish: OnFinish = useCallback(
     ({ elapsedSeconds, plannedSeconds, scene, stats }) => {
@@ -720,8 +733,12 @@ export default function App() {
           posture: config.posture,
         },
         settings.compactFocus,
-      );
-      setView(settings.compactFocus ? "dashboard" : "focus");
+      )?.then(() => {
+        setView(settings.compactFocus ? "dashboard" : "focus");
+      }).catch((error) => {
+        showToast(String(error));
+        void refreshRecovery();
+      });
       return;
     }
     setWebFocusing(true);
@@ -736,14 +753,17 @@ export default function App() {
     config.timelapse,
     desktopWidget,
     settings.compactFocus,
+    refreshRecovery,
+    showToast,
   ]);
 
   const cancelFocus = useCallback(() => {
     setWebFocusing(false);
     if (desktopWidget) {
-      void window.luminaDesktop?.cancelFocus?.();
-      setView("dashboard");
-      showToast("已放弃本轮 · 没有写入学习记录");
+      void window.luminaDesktop?.cancelFocus?.()?.then(() => {
+        setView("dashboard");
+        showToast("已放弃本轮 · 没有写入学习记录");
+      }).catch(() => showToast("未能放弃本轮 · 请重试"));
       return;
     }
     window.luminaDesktop?.exitCompact();
@@ -892,13 +912,16 @@ export default function App() {
             onFinishFocus={
               desktopWidget
                 ? async () => {
-                    const finished = await window.luminaDesktop?.finishFocus?.();
-                    if (finished) {
-                      const built = recapFromFinished(finished);
-                      latestRecapRef.current = built;
-                      setRecap(built);
-                      setView("recap");
-                      void refreshRemoteSessions();
+                    try {
+                      const finished = await window.luminaDesktop?.finishFocus?.();
+                      if (finished) {
+                        const built = recapFromFinished(finished);
+                        latestRecapRef.current = built;
+                        setRecap(built);
+                        setView("recap");
+                      }
+                    } catch {
+                      showToast("专注保存失败 · 请再次点击结束重试");
                     }
                   }
                 : undefined
@@ -1005,6 +1028,7 @@ export default function App() {
 
       {settingsOpen && (
         <SettingsPanel
+          nativeEnvironment={nativeEnvironment}
           settings={settings}
           adaptiveTheme={adaptiveTheme}
           production={productionMode}
@@ -1056,8 +1080,9 @@ export default function App() {
       {productionMode && recovery && (
         <RecoveryPrompt
           recovery={recovery}
-          onSave={saveRecovery}
-          onDiscard={discardRecovery}
+          busy={recoveryBusy}
+          onSave={() => void resolveRecovery("save")}
+          onDiscard={() => void resolveRecovery("discard")}
         />
       )}
 

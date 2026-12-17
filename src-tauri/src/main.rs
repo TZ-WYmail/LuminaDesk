@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dropbox;
 mod environment;
+mod folder_sync;
 mod posture;
+mod recovery;
 mod store;
 mod sync;
 mod telemetry;
@@ -9,6 +12,7 @@ mod timelapse;
 mod updater;
 mod wallpaper;
 
+use environment::EnvironmentKind;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -158,6 +162,7 @@ struct DesktopState {
     posture_reason: Option<String>,
     posture_alerts_count: u64,
     latest_finished: Option<FinishedSessionPayload>,
+    finish_save_failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -223,6 +228,8 @@ struct SessionRuntime {
     low_power: bool,
     rest_routine_id: String,
     rest_recent: Vec<String>,
+    session_id: Option<String>,
+    pending_finish: Option<recovery::Record>,
     orbit_distance: f64,
     orbit_velocity: f64,
     orbit_resonance_ticks: u64,
@@ -247,6 +254,8 @@ impl Default for SessionRuntime {
             low_power: true,
             rest_routine_id: "eye_care".into(),
             rest_recent: Vec::new(),
+            session_id: None,
+            pending_finish: None,
             orbit_distance: 0.0,
             orbit_velocity: 0.0,
             orbit_resonance_ticks: 0,
@@ -269,6 +278,9 @@ impl SessionRuntime {
 
 struct AppState {
     telemetry: Mutex<Telemetry>,
+    focus_transition: Mutex<()>,
+    video_encoder: Mutex<()>,
+    environment: EnvironmentKind,
     runtime: Mutex<SessionRuntime>,
     adaptive_theme: Mutex<AdaptiveTheme>,
     timelapse: Mutex<timelapse::TimelapseManager>,
@@ -298,10 +310,6 @@ fn layout_path(data_dir: &PathBuf) -> PathBuf {
 
 fn config_path(data_dir: &PathBuf) -> PathBuf {
     data_dir.join("focus-config.json")
-}
-
-fn recovery_path(data_dir: &PathBuf) -> PathBuf {
-    data_dir.join("session-recovery.json")
 }
 
 fn load_layout(data_dir: &PathBuf) -> DesktopLayout {
@@ -688,6 +696,7 @@ fn build_desktop_state(state: &AppState) -> DesktopState {
         posture_reason: posture_snap.reason,
         posture_alerts_count: posture_snap.alerts_count,
         latest_finished: runtime.latest_finished.clone(),
+        finish_save_failed: runtime.pending_finish.is_some(),
     }
 }
 
@@ -742,57 +751,75 @@ fn emit_desktop_state(app: &tauri::AppHandle, state: &AppState) {
     let _ = app.emit("focus:state", &desktop_state);
 }
 
+fn make_recovery(state: &AppState, finishing: bool) -> Option<recovery::Record> {
+    let runtime = state.runtime.lock().unwrap();
+    if let Some(pending) = &runtime.pending_finish {
+        return Some(pending.clone());
+    }
+    let telemetry = state.telemetry.lock().unwrap();
+    if !telemetry.active() {
+        return None;
+    }
+    Some(recovery::Record {
+        version: 2,
+        started_at: telemetry.started_ms()? as u64,
+        updated_at: now_ms() as u64,
+        session_id: runtime.session_id.clone(),
+        meta: SessionMeta {
+            scene: runtime.config.scene.clone(),
+            planned_sec: if runtime.config.count_up { 0 } else { runtime.config.duration_min * 60 },
+            timelapse: runtime.config.timelapse,
+            posture: runtime.config.posture,
+        },
+        summary: telemetry.build_summary(),
+        finishing,
+        posture_score: 0,
+        posture_alerts: 0,
+        orbit_distance: (runtime.orbit_distance * 10.0).round() / 10.0,
+        interval: state.timelapse.lock().unwrap().config.interval_sec as i64,
+    })
+}
+
 fn write_recovery(state: &AppState) {
-    let (active, summary, started_at) = {
-        let telemetry = state.telemetry.lock().unwrap();
-        (
-            telemetry.active(),
-            telemetry.build_summary(),
-            telemetry.started_ms().unwrap_or_else(now_ms),
-        )
-    };
-    if !active {
-        return;
+    if let Some(record) = make_recovery(state, false) {
+        if let Err(error) = recovery::write(&state.data_dir, &record) {
+            eprintln!("Unable to save the session checkpoint: {error}");
+        }
     }
-    let config = state.runtime.lock().unwrap().config.clone();
-    let meta = SessionMeta {
-        scene: config.scene,
-        planned_sec: if config.count_up { 0 } else { config.duration_min * 60 },
-        timelapse: false,
-        posture: false,
-    };
-    let payload = serde_json::json!({
-        "version": 1,
-        "startedAt": started_at,
-        "updatedAt": now_ms(),
-        "meta": meta,
-        "summary": summary,
-    });
-    let _ = fs::write(recovery_path(&state.data_dir), payload.to_string());
 }
 
-fn clear_recovery_file(state: &AppState) {
-    let _ = fs::remove_file(recovery_path(&state.data_dir));
+fn unresolved_recovery(state: &AppState) -> Result<Option<recovery::Record>, String> {
+    let Some(record) = recovery::read(&state.data_dir)?.filter(recovery::Record::recoverable) else {
+        return Ok(None);
+    };
+    // A committed record must not prompt for recovery even if its snapshot
+    // survived the crash window after COMMIT.
+    if let Some(connection) = state.store.lock().unwrap().as_ref() {
+        if recovery::committed(connection, &record.id())? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(record))
 }
 
-fn read_recovery(state: &AppState) -> Option<serde_json::Value> {
-    let text = fs::read_to_string(recovery_path(&state.data_dir)).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let updated = value.get("updatedAt")?.as_u64()? as u128;
-    if now_ms().saturating_sub(updated) > 12 * 60 * 60 * 1000 {
-        clear_recovery_file(state);
-        return None;
+// Called with focus_transition held, so no competing window can start a new
+// focus or discard the recovery file while the previous focus is committing.
+fn check_focus_start(state: &AppState) -> Result<(), String> {
+    if state.exiting.load(Ordering::SeqCst) {
+        return Err("应用正在退出".into());
     }
-    let elapsed = value
-        .get("summary")
-        .and_then(|summary| summary.get("elapsedSec"))
-        .and_then(|elapsed| elapsed.as_u64())
-        .unwrap_or(0);
-    if elapsed < 60 {
-        clear_recovery_file(state);
-        return None;
+    if state.telemetry.lock().unwrap().active() {
+        return Err("已有一轮专注，请先结束或放弃本轮".into());
     }
-    Some(value)
+    if unresolved_recovery(state)?.is_some() {
+        return Err("请在主窗口保存或丢弃待恢复的专注记录，再开始新一轮".into());
+    }
+    Ok(())
+}
+
+fn new_session_id() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("live-{now:x}-{:x}", std::process::id())
 }
 
 fn ensure_hook(app: &tauri::AppHandle) {
@@ -872,141 +899,127 @@ fn sync_timer_height(app: &tauri::AppHandle, state: &AppState) {
     apply_timer_height(app, should_expand);
 }
 
-fn complete_focus_internal(app: &tauri::AppHandle, state: &AppState) -> Option<FinishedSessionPayload> {
-    let (summary, started_ms) = {
-        let mut telemetry = state.telemetry.lock().unwrap();
-        if !telemetry.active() {
-            return None;
+fn complete_focus_internal(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> Result<Option<FinishedSessionPayload>, String> {
+    let pending = state.runtime.lock().unwrap().pending_finish.clone();
+    let record = if let Some(record) = pending {
+        record
+    } else {
+        {
+            let mut telemetry = state.telemetry.lock().unwrap();
+            if !telemetry.active() {
+                return Ok(None);
+            }
+            // Freeze the timer and final statistics; a retry saves the same session.
+            telemetry.pause();
         }
-        let started = telemetry.started_ms().unwrap_or_else(now_ms);
-        (telemetry.stop(), started)
+        let mut record = make_recovery(state, true).expect("active focus holds its start time");
+        state.timelapse.lock().unwrap().set_paused(true);
+        let posture = state.posture.set_paused_or_stop(true);
+        if record.meta.posture {
+            record.posture_score = posture.score;
+            record.posture_alerts = posture.alerts_count;
+        }
+        record
     };
-
-    clear_recovery_file(state);
-    apply_timer_ghost(app, state, false);
-    let posture_snap = state.posture.set_paused_or_stop(true);
-
-    let (config, orbit_distance) = {
+    if let Err(error) = recovery::write(&state.data_dir, &record) {
+        eprintln!("Unable to checkpoint the final focus before database commit: {error}");
+    }
+    let saved = persist_focus(state, &record);
+    let (payload, inserted) = match saved {
+        Ok(saved) => saved,
+        Err(error) => {
+            state.runtime.lock().unwrap().pending_finish = Some(record);
+            apply_timer_ghost(app, state, false);
+            emit_desktop_state(app, state);
+            return Err(format!("专注保存失败，请检查磁盘或数据库后重试：{error}"));
+        }
+    };
+    state.telemetry.lock().unwrap().stop();
+    {
         let mut runtime = state.runtime.lock().unwrap();
-        let dist = (runtime.orbit_distance * 10.0).round() / 10.0;
         runtime.mode = SessionMode::Idle;
+        runtime.pending_finish = None;
+        runtime.session_id = None;
         runtime.drift_alert = false;
         runtime.drift_snoozed_until = None;
         runtime.timer_expanded = false;
         runtime.orbit_distance = 0.0;
         runtime.orbit_velocity = 0.0;
         runtime.orbit_resonance_ticks = 0;
-        (runtime.config.clone(), dist)
-    };
-    sync_timer_height(app, state);
-
-    let planned_sec = if config.count_up {
-        summary.snapshot.elapsed_sec.max(60)
-    } else {
-        config.duration_min * 60
-    };
-    let planned_min = ((planned_sec as f64 / 60.0).round() as i64).max(1);
-    let minutes = summary.minutes.max(1);
-    let tag = compute_session_tag(minutes, summary.delete_rate, &summary.curve);
-
-    let started_ms_i64 = started_ms as i64;
-    let (date_key, start_clock) = {
-        let conn = state.store.lock().unwrap();
-        conn.as_ref()
-            .and_then(|c| store::local_date_and_clock(c, started_ms_i64).ok())
-            .unwrap_or_else(|| ("1970-01-01".into(), "00:00".into()))
-    };
-
-    let session_id = format!("live-{}", store::now_millis());
-    let (lapse_work, max_storage_mb, default_interval) = {
-        let mut mgr = state.timelapse.lock().unwrap();
-        let max_mb = mgr.config.max_storage_mb;
-        let def_int = mgr.config.interval_sec as i64;
-        (mgr.finish_and_take_workdir(), max_mb, def_int)
-    };
-
-    let (timelapse_path, timelapse_frames, timelapse_interval) =
-        if let Some((work_dir, interval_sec)) = lapse_work {
-            match timelapse::synthesize_from_workdir(
-                &state.data_dir,
-                &work_dir,
-                &session_id,
-                interval_sec,
-                max_storage_mb,
-            ) {
-                Some((mp4, frames, interval)) => (Some(mp4), frames, interval),
-                None => (None, 0, interval_sec as i64),
-            }
-        } else {
-            (None, 0, default_interval)
-        };
-
-    let session = store::Session {
-        id: session_id,
-        date_key,
-        start: start_clock,
-        started_at: Some(started_ms_i64),
-        minutes: minutes as i64,
-        planned: planned_min,
-        scene: config.scene.clone(),
-        net_input: summary.net_input as i64,
-        delete_rate: summary.delete_rate,
-        kpm: summary.snapshot.kpm as i64,
-        cpm: summary.snapshot.cpm as i64,
-        posture: if config.posture {
-            posture_snap.score as i64
-        } else {
-            0
-        },
-        tag,
-        curve: summary.curve.clone(),
-        timelapse_path,
-        timelapse_frames,
-        timelapse_interval,
-        orbit_distance,
-        updated_at: store::now_millis(),
-    };
-
-    {
-        let conn = state.store.lock().unwrap();
-        if let Some(c) = conn.as_ref() {
-            let _ = store::save_session(c, &session);
-        }
-    }
-
-    trigger_background_auto_sync(app.clone());
-
-    let payload = FinishedSessionPayload {
-        session,
-        elapsed_sec: summary.snapshot.elapsed_sec,
-        planned_sec,
-        scene: config.scene,
-        net_input: summary.net_input,
-        delete_rate: summary.delete_rate,
-        kpm: summary.snapshot.kpm,
-        cpm: summary.snapshot.cpm,
-        curve: summary.curve,
-        posture_score: if config.posture { posture_snap.score } else { 0 },
-        posture_alerts: if config.posture {
-            posture_snap.alerts_count
-        } else {
-            0
-        },
-        orbit_distance,
-    };
-
-    {
-        let mut runtime = state.runtime.lock().unwrap();
         runtime.latest_finished = Some(payload.clone());
     }
-
+    // Detach the capture before enabling a new focus; encoding itself can take
+    // much longer and must not delay or undo a completed SQLite record.
+    let work = {
+        let mut manager = state.timelapse.lock().unwrap();
+        let max_storage_mb = manager.config.max_storage_mb;
+        manager
+            .finish_and_take_workdir()
+            .map(|(dir, interval)| (dir, interval, max_storage_mb))
+    };
+    apply_timer_ghost(app, state, false);
+    sync_timer_height(app, state);
     let _ = app.emit("focus:finished", &payload);
     let _ = app.emit("sessions:updated", ());
     emit_desktop_state(app, state);
-    Some(payload)
+    if inserted {
+        trigger_background_auto_sync(app.clone());
+    }
+    if let Some((work_dir, interval, max_storage_mb)) = work {
+        let app = app.clone();
+        let mut video_payload = payload.clone();
+        std::thread::spawn(move || {
+            let state = app.state::<AppState>();
+            let _encoder = state.video_encoder.lock().unwrap();
+            let Some((path, frames, interval)) = timelapse::synthesize_from_workdir(
+                &state.data_dir,
+                &work_dir,
+                &video_payload.session.id,
+                interval,
+                max_storage_mb,
+            ) else {
+                return;
+            };
+            let attached = {
+                let connection = state.store.lock().unwrap();
+                connection.as_ref().is_some_and(|connection| {
+                    store::attach_session_timelapse(
+                        connection, &video_payload.session.id, &path, frames, interval,
+                    ).is_ok()
+                })
+            };
+            if !attached {
+                eprintln!("Unable to attach the completed timelapse to its saved focus");
+                return;
+            }
+            video_payload.session.timelapse_path = Some(path);
+            video_payload.session.timelapse_frames = frames;
+            video_payload.session.timelapse_interval = interval;
+            {
+                let mut runtime = state.runtime.lock().unwrap();
+                if runtime.latest_finished.as_ref().is_some_and(|latest| latest.session.id == video_payload.session.id) {
+                    runtime.latest_finished = Some(video_payload.clone());
+                }
+            }
+            let _ = app.emit("focus:video-ready", &video_payload);
+            let _ = app.emit("sessions:updated", ());
+        });
+    }
+    Ok(Some(payload))
 }
 
-/// Computes one 500ms tick increment of orbital distance (`ly`) and updates resonance streak ticks.
+fn persist_focus(
+    state: &AppState,
+    record: &recovery::Record,
+) -> Result<(FinishedSessionPayload, bool), String> {
+    let mut connection = state.store.lock().map_err(|error| error.to_string())?;
+    let connection = connection.as_mut().ok_or("本地数据库暂不可用")?;
+    recovery::commit(connection, &state.data_dir, record)
+}
+
 fn compute_orbit_step(
     kpm: u64,
     typing_keys: u64,
@@ -1107,6 +1120,10 @@ fn start_ticker(app: tauri::AppHandle) {
                     last_rest_paused = None;
                 }
                 SessionMode::Focusing => {
+                    let _transition = state.focus_transition.lock().unwrap();
+                    if state.runtime.lock().unwrap().mode != SessionMode::Focusing {
+                        continue;
+                    }
                     last_rest_sec = None;
                     last_rest_paused = None;
                     let (snapshot, drift_now) = {
@@ -1114,8 +1131,7 @@ fn start_ticker(app: tauri::AppHandle) {
                         telemetry.record_sample();
                         (telemetry.snapshot(), telemetry.check_drift())
                     };
-
-                    let (should_finish, drift_alert) = {
+                    let (auto_finish_id, drift_alert) = {
                         let mut runtime = state.runtime.lock().unwrap();
                         let scene_snapshot = runtime.config.scene.clone();
                         let step = compute_orbit_step(
@@ -1137,20 +1153,49 @@ fn start_ticker(app: tauri::AppHandle) {
                                 runtime.drift_alert = true;
                             }
                         }
-                        let finish = !runtime.config.count_up
-                            && snapshot.elapsed_sec >= runtime.config.duration_min * 60;
-                        (finish, runtime.drift_alert)
+                        let auto_finish_id = if runtime.pending_finish.is_none()
+                            && !runtime.config.count_up
+                            && snapshot.elapsed_sec >= runtime.config.duration_min * 60
+                        {
+                            runtime.session_id.clone()
+                        } else {
+                            None
+                        };
+                        (auto_finish_id, runtime.drift_alert)
                     };
 
-                    if should_finish {
+
+                    ticks += 1;
+                    if ticks % 60 == 0 {
+                        write_recovery(&state);
+                    }
+                    // Window geometry methods may wait on the UI thread. Never
+                    // hold this lock on the ticker when calling those methods.
+                    drop(_transition);
+                    if let Some(id) = auto_finish_id {
                         last_focus_sec = None;
                         last_focus_paused = None;
                         last_focus_drift = None;
                         last_focus_posture_alert = None;
-                        let _ = complete_focus_internal(&app, &state);
+                        let ui_app = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            let state = ui_app.state::<AppState>();
+                            let _transition = state.focus_transition.lock().unwrap();
+                            if state.exiting.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let current = {
+                                let runtime = state.runtime.lock().unwrap();
+                                runtime.session_id.as_deref() == Some(id.as_str())
+                                    && runtime.pending_finish.is_none()
+                                    && runtime.mode == SessionMode::Focusing
+                            };
+                            if current {
+                                let _ = complete_focus_internal(&ui_app, &state);
+                            }
+                        });
                         continue;
                     }
-
                     let posture_alert = state.posture.live_snapshot().alert;
                     if should_emit_focus_tick(
                         last_focus_sec,
@@ -1169,11 +1214,6 @@ fn start_ticker(app: tauri::AppHandle) {
                         let _ = app.emit("telemetry:tick", &snapshot);
                         sync_timer_height(&app, &state);
                         emit_desktop_state(&app, &state);
-                    }
-
-                    ticks += 1;
-                    if ticks % 60 == 0 {
-                        write_recovery(&state);
                     }
                 }
                 SessionMode::Resting => {
@@ -1223,6 +1263,7 @@ fn quit_application(app: &tauri::AppHandle) {
         if state.exiting.swap(true, Ordering::SeqCst) {
             return;
         }
+        let _transition = state.focus_transition.lock().unwrap();
         save_all_visible_layouts(app, &state);
         state.timelapse.lock().unwrap().cancel_recording();
         state.posture.shutdown();
@@ -1460,7 +1501,9 @@ fn start_focus(
     state: State<AppState>,
     config: Option<FocusConfigPayload>,
     hide_main_window: Option<bool>,
-) -> DesktopState {
+) -> Result<DesktopState, String> {
+    let _transition = state.focus_transition.lock().unwrap();
+    check_focus_start(&state)?;
     let (resolved_config, low_power) = {
         let mut runtime = state.runtime.lock().unwrap();
         if let Some(next) = config {
@@ -1481,7 +1524,7 @@ fn start_focus(
         runtime.orbit_resonance_ticks = 0;
         (runtime.config.clone(), runtime.low_power)
     };
-    clear_recovery_file(&state);
+    state.runtime.lock().unwrap().session_id = Some(new_session_id());
     ensure_hook(&app);
     state.telemetry.lock().unwrap().start();
     if resolved_config.timelapse {
@@ -1499,11 +1542,15 @@ fn start_focus(
         let _ = hide_main(app.clone(), state.clone());
     }
     emit_desktop_state(&app, &state);
-    build_desktop_state(&state)
+    Ok(build_desktop_state(&state))
 }
 
 #[tauri::command]
 fn toggle_pause(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
+    let _transition = state.focus_transition.lock().unwrap();
+    if state.runtime.lock().unwrap().pending_finish.is_some() {
+        return build_desktop_state(&state);
+    }
     let (mode, posture_enabled, low_power) = {
         let runtime = state.runtime.lock().unwrap();
         (runtime.mode, runtime.config.posture, runtime.low_power)
@@ -1542,12 +1589,21 @@ fn toggle_pause(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
 }
 
 #[tauri::command]
-fn finish_focus(app: tauri::AppHandle, state: State<AppState>) -> Option<FinishedSessionPayload> {
+fn finish_focus(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+) -> Result<Option<FinishedSessionPayload>, String> {
+    let _transition = state.focus_transition.lock().unwrap();
     complete_focus_internal(&app, &state)
 }
 
 #[tauri::command]
-fn cancel_focus(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
+fn cancel_focus(app: tauri::AppHandle, state: State<AppState>) -> Result<DesktopState, String> {
+    let _transition = state.focus_transition.lock().unwrap();
+    if !state.telemetry.lock().unwrap().active() {
+        return Ok(build_desktop_state(&state));
+    }
+    recovery::clear(&state.data_dir).map_err(|error| error.to_string())?;
     {
         let mut telemetry = state.telemetry.lock().unwrap();
         if telemetry.active() {
@@ -1556,11 +1612,12 @@ fn cancel_focus(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
     }
     state.timelapse.lock().unwrap().cancel_recording();
     state.posture.set_paused_or_stop(true);
-    clear_recovery_file(&state);
     apply_timer_ghost(&app, &state, false);
     {
         let mut runtime = state.runtime.lock().unwrap();
         runtime.mode = SessionMode::Idle;
+        runtime.pending_finish = None;
+        runtime.session_id = None;
         runtime.drift_alert = false;
         runtime.drift_snoozed_until = None;
         runtime.timer_expanded = false;
@@ -1570,7 +1627,7 @@ fn cancel_focus(app: tauri::AppHandle, state: State<AppState>) -> DesktopState {
     }
     sync_timer_height(&app, &state);
     emit_desktop_state(&app, &state);
-    build_desktop_state(&state)
+    Ok(build_desktop_state(&state))
 }
 
 #[tauri::command]
@@ -1579,6 +1636,10 @@ fn start_rest(
     state: State<AppState>,
     minutes: Option<u64>,
 ) -> DesktopState {
+    let _transition = state.focus_transition.lock().unwrap();
+    if state.telemetry.lock().unwrap().active() {
+        return build_desktop_state(&state);
+    }
     state.posture.set_paused_or_stop(true);
     {
         let mut runtime = state.runtime.lock().unwrap();
@@ -1750,7 +1811,9 @@ fn start_telemetry(
     app: tauri::AppHandle,
     state: State<AppState>,
     meta: SessionMeta,
-) -> StartResult {
+) -> Result<StartResult, String> {
+    let _transition = state.focus_transition.lock().unwrap();
+    check_focus_start(&state)?;
     let (low_power, posture_enabled) = {
         let mut runtime = state.runtime.lock().unwrap();
         runtime.config.scene = meta.scene;
@@ -1770,7 +1833,7 @@ fn start_telemetry(
         runtime.orbit_resonance_ticks = 0;
         (runtime.low_power, runtime.config.posture)
     };
-    clear_recovery_file(&state);
+    state.runtime.lock().unwrap().session_id = Some(new_session_id());
     ensure_hook(&app);
     let snapshot = state.telemetry.lock().unwrap().start();
     if meta.timelapse {
@@ -1784,7 +1847,7 @@ fn start_telemetry(
         state.posture.set_paused_or_stop(true);
     }
     emit_desktop_state(&app, &state);
-    StartResult { ok: true, snapshot }
+    Ok(StartResult { ok: true, snapshot })
 }
 
 #[tauri::command]
@@ -1799,6 +1862,10 @@ fn pause_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Snapshot {
 
 #[tauri::command]
 fn resume_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Snapshot {
+    let _transition = state.focus_transition.lock().unwrap();
+    if state.runtime.lock().unwrap().pending_finish.is_some() {
+        return state.telemetry.lock().unwrap().snapshot();
+    }
     let snapshot = state.telemetry.lock().unwrap().resume();
     let (low_power, posture_enabled) = {
         let runtime = state.runtime.lock().unwrap();
@@ -1819,10 +1886,13 @@ fn snapshot_telemetry(state: State<AppState>) -> Snapshot {
 
 #[tauri::command]
 fn stop_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Summary {
+    let _transition = state.focus_transition.lock().unwrap();
+    // Legacy frontend stops collection before independently saving its session.
+    // Never remove a recovery snapshot before that independent save succeeds.
+    write_recovery(&state);
     let summary = state.telemetry.lock().unwrap().stop();
     state.timelapse.lock().unwrap().cancel_recording();
     state.posture.set_paused_or_stop(true);
-    clear_recovery_file(&state);
     {
         let mut runtime = state.runtime.lock().unwrap();
         runtime.mode = SessionMode::Idle;
@@ -1835,11 +1905,15 @@ fn stop_telemetry(app: tauri::AppHandle, state: State<AppState>) -> Summary {
 
 fn trigger_background_auto_sync(app: tauri::AppHandle) {
     std::thread::spawn(move || {
-        let _ = run_sync_job(&app, true);
+        let _ = run_sync_job(&app, true, None);
     });
 }
 
-fn run_sync_job(app: &tauri::AppHandle, automatic: bool) -> Result<Option<sync::SyncResult>, String> {
+fn run_sync_job(
+    app: &tauri::AppHandle,
+    automatic: bool,
+    migration_folder: Option<&str>,
+) -> Result<Option<sync::SyncResult>, String> {
     let state = app.state::<AppState>();
     let _job = if automatic {
         state.sync_job.lock().map_err(|_| "同步任务异常")?
@@ -1867,7 +1941,10 @@ fn run_sync_job(app: &tauri::AppHandle, automatic: bool) -> Result<Option<sync::
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
     )
     .map_err(|error| format!("无法打开同步数据库: {error}"))
-    .and_then(|mut conn| working.sync_now(&state.data_dir, &mut conn, check_current));
+    .and_then(|mut conn| match migration_folder {
+        Some(folder) => working.migrate_local_folder(&mut conn, folder, check_current),
+        None => working.sync_now(&state.data_dir, &mut conn, check_current),
+    });
 
     let public_config = {
         let mut manager = state.sync.lock().unwrap();
@@ -1905,7 +1982,8 @@ fn save_session(
     session: store::Session,
 ) -> Result<bool, String> {
     let connection = state.store.lock().unwrap();
-    if let Some(connection) = connection.as_ref() {
+    {
+        let connection = connection.as_ref().ok_or("本地数据库暂不可用")?;
         store::save_session(connection, &session)?;
     }
     drop(connection);
@@ -2057,10 +2135,10 @@ fn update_sync_config(
     app: tauri::AppHandle,
     state: State<AppState>,
     patch: sync::SyncConfigPatch,
-) -> sync::SyncConfigPublic {
-    let updated = state.sync.lock().unwrap().apply_patch(&state.data_dir, patch);
+) -> Result<sync::SyncConfigPublic, String> {
+    let updated = state.sync.lock().unwrap().apply_patch(&state.data_dir, patch)?;
     let _ = app.emit("sync:updated", &updated);
-    updated
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -2115,10 +2193,21 @@ async fn finish_dropbox_auth(
 
 #[tauri::command]
 async fn sync_now(app: tauri::AppHandle) -> Result<sync::SyncResult, String> {
-    tauri::async_runtime::spawn_blocking(move || run_sync_job(&app, false))
+    tauri::async_runtime::spawn_blocking(move || run_sync_job(&app, false, None))
         .await
         .map_err(|error| format!("同步任务未完成: {error}"))??
         .ok_or_else(|| "同步任务未启动".into())
+}
+
+#[tauri::command]
+async fn migrate_dropbox_folder(
+    app: tauri::AppHandle,
+    expected_folder: String,
+) -> Result<sync::SyncResult, String> {
+    tauri::async_runtime::spawn_blocking(move || run_sync_job(&app, false, Some(&expected_folder)))
+        .await
+        .map_err(|error| format!("目录迁移未完成: {error}"))??
+        .ok_or_else(|| "目录迁移未启动".into())
 }
 
 #[tauri::command]
@@ -2141,21 +2230,59 @@ fn launch_browser(url: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_recovery(state: State<AppState>) -> Option<serde_json::Value> {
-    read_recovery(&state)
+fn get_recovery(state: State<AppState>) -> Result<Option<recovery::Record>, String> {
+    let _transition = state.focus_transition.lock().unwrap();
+    if state.telemetry.lock().unwrap().active() {
+        return Ok(None);
+    }
+    unresolved_recovery(&state)
 }
 
 #[tauri::command]
-fn clear_recovery(app: tauri::AppHandle, state: State<AppState>) -> bool {
-    clear_recovery_file(&state);
+fn save_recovery(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    started_at: u64,
+) -> Result<Option<FinishedSessionPayload>, String> {
+    let _transition = state.focus_transition.lock().unwrap();
+    if state.telemetry.lock().unwrap().active() {
+        return Err("当前已有专注，暂不能恢复旧记录".into());
+    }
+    let Some(record) = unresolved_recovery(&state)? else {
+        return Ok(None);
+    };
+    if record.started_at != started_at {
+        return Err("恢复记录已变更，请刷新后重试".into());
+    }
+    let (payload, inserted) = persist_focus(&state, &record)?;
     let _ = app.emit("recovery:updated", ());
-    true
+    let _ = app.emit("sessions:updated", ());
+    if inserted {
+        trigger_background_auto_sync(app);
+    }
+    Ok(Some(payload))
 }
 
 #[tauri::command]
-fn get_app_info() -> AppInfo {
+fn clear_recovery(app: tauri::AppHandle, state: State<AppState>, started_at: u64) -> Result<bool, String> {
+    let _transition = state.focus_transition.lock().unwrap();
+    if state.telemetry.lock().unwrap().active() {
+        return Err("当前已有专注，暂不能丢弃旧记录".into());
+    }
+    if let Some(record) = recovery::read(&state.data_dir)? {
+        if record.started_at != started_at {
+            return Err("恢复记录已变更，请刷新后重试".into());
+        }
+        recovery::clear(&state.data_dir).map_err(|error| format!("无法删除恢复快照：{error}"))?;
+    }
+    let _ = app.emit("recovery:updated", ());
+    Ok(true)
+}
+
+#[tauri::command]
+fn get_app_info(state: State<AppState>) -> AppInfo {
     AppInfo {
-        mode: "production".into(),
+        mode: state.environment.name().into(),
         version: env!("CARGO_PKG_VERSION").into(),
         platform: std::env::consts::OS.into(),
     }
@@ -2239,8 +2366,9 @@ fn snooze_posture(app: tauri::AppHandle, state: State<AppState>, minutes: u64) -
 }
 
 #[tauri::command]
-async fn check_app_update() -> Result<updater::AppUpdateInfo, String> {
-    tauri::async_runtime::spawn_blocking(updater::check_for_update)
+async fn check_app_update(app: tauri::AppHandle) -> Result<updater::AppUpdateInfo, String> {
+    let environment = app.state::<AppState>().environment;
+    tauri::async_runtime::spawn_blocking(move || updater::check_for_update(environment))
         .await
         .map_err(|e| format!("检查更新任务异常: {e}"))?
 }
@@ -2252,12 +2380,12 @@ async fn install_app_update(
     asset_url: String,
     sha256_url: String,
 ) -> Result<updater::AppUpdateInstallResult, String> {
-    let data_dir = {
+    let (data_dir, environment) = {
         let state = app.state::<AppState>();
-        state.data_dir.clone()
+        (state.data_dir.clone(), state.environment)
     };
     let result = tauri::async_runtime::spawn_blocking(move || {
-        updater::download_and_install_update(&data_dir, &asset_name, &asset_url, &sha256_url)
+        updater::download_and_install_update(environment, &data_dir, &asset_name, &asset_url, &sha256_url)
     })
     .await
     .map_err(|e| format!("安装更新任务异常: {e}"))??;
@@ -2314,11 +2442,14 @@ fn main() {
                 .flatten()
                 .and_then(|json| serde_json::from_str::<posture::PostureBaseline>(&json).ok());
             let posture_mgr = posture::PostureManager::new(&data_dir, posture_baseline);
-            let sync_mgr = sync::SyncManager::load(&data_dir);
+            let sync_mgr = sync::SyncManager::load(&data_dir, environment.kind);
             sync::warm_proxy_resolver();
 
             app.manage(AppState {
                 telemetry: Mutex::new(Telemetry::new()),
+                focus_transition: Mutex::new(()),
+                video_encoder: Mutex::new(()),
+                environment: environment.kind,
                 runtime: Mutex::new(SessionRuntime {
                     config,
                     ..SessionRuntime::default()
@@ -2476,10 +2607,12 @@ fn main() {
             start_dropbox_auth,
             finish_dropbox_auth,
             sync_now,
+            migrate_dropbox_folder,
             open_external_url,
             check_app_update,
             install_app_update,
             get_recovery,
+            save_recovery,
             clear_recovery,
             get_app_info,
         ])

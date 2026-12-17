@@ -9,6 +9,7 @@ export function SettingsPanel({
   settings,
   adaptiveTheme,
   production,
+  nativeEnvironment = null,
   initialUpdateInfo = null,
   onUpdateInfoChange,
   onChange,
@@ -23,6 +24,7 @@ export function SettingsPanel({
   settings: Settings;
   adaptiveTheme?: AdaptiveTheme | null;
   production: boolean;
+  nativeEnvironment?: NativeAppEnvironment | null;
   initialUpdateInfo?: AppUpdateInfo | null;
   onUpdateInfoChange?: (info: AppUpdateInfo | null) => void;
   onChange: (patch: Partial<Settings>) => void;
@@ -164,6 +166,7 @@ export function SettingsPanel({
   const handleInstallUpdate = async () => {
     const api = window.luminaDesktop;
     if (
+      nativeEnvironment !== "production" ||
       !api?.installAppUpdate ||
       !updateInfo?.assetName ||
       !updateInfo?.assetUrl ||
@@ -668,10 +671,10 @@ export function SettingsPanel({
           {window.luminaDesktop?.checkAppUpdate && (
             <section className="settings-section update-box">
               <div className="settings-section__title">
-                <span>自动检查与升级</span>
-                <small>SHA256SUMS + pkexec</small>
+                <span>{nativeEnvironment === "production" ? "自动检查与升级" : "当前环境更新"}</span>
+                <small>{nativeEnvironment === "production" ? "SHA256SUMS + pkexec" : "独立构建"}</small>
               </div>
-              <div className="settings-toggle-row">
+              {nativeEnvironment === "production" && <div className="settings-toggle-row">
                 <div>
                   <b>启动时自动检查更新</b>
                   <span>后台静默核对 GitHub Releases（每 6 小时最多一次）</span>
@@ -681,10 +684,11 @@ export function SettingsPanel({
                   onChange={(autoCheckUpdates) => onChange({ autoCheckUpdates })}
                   label="启动时自动检查更新"
                 />
-              </div>
+              </div>}
               <p className="update-box__msg">
-                {updateInfo?.statusMessage ??
-                  `当前版本 v${appVersion} · 将从 GitHub Releases 核对最新版 .deb 与 SHA256SUMS。`}
+                {updateInfo?.statusMessage ?? (nativeEnvironment === "production"
+                  ? `当前版本 v${appVersion} · 将从 GitHub Releases 核对正式版与 SHA256SUMS。`
+                  : `当前版本 v${appVersion} · 非正式环境不会自动更新或安装正式包。`)}
               </p>
               {updateInfo && (
                 <div className="update-meta-row">
@@ -717,7 +721,7 @@ export function SettingsPanel({
                   <Icon name="refresh" size={14} />
                   {updateBusy === "check" ? "正在检查…" : "检查更新"}
                 </button>
-                {updateInfo?.hasUpdate &&
+                {nativeEnvironment === "production" && updateInfo?.hasUpdate &&
                   updateInfo.assetName &&
                   updateInfo.assetUrl &&
                   updateInfo.sha256Url && (

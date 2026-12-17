@@ -1,17 +1,18 @@
+use crate::dropbox::{self, CurlDropbox, DropboxFiles, UploadOutcome};
+use crate::environment::EnvironmentKind;
+use crate::folder_sync::{self, Mode as FolderMode};
 use crate::store::{self, Session, TodoItem};
 use gdk_pixbuf::gio::{prelude::ProxyResolverExt, Cancellable, ProxyResolver};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
 const DROPBOX_TOKEN_URL: &str = "https://api.dropboxapi.com/oauth2/token";
-const DROPBOX_DOWNLOAD_URL: &str = "https://content.dropboxapi.com/2/files/download";
-const DROPBOX_UPLOAD_URL: &str = "https://content.dropboxapi.com/2/files/upload";
-const MAX_SYNC_BUNDLE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_SYNC_BUNDLE_BYTES: usize = 32 * 1024 * 1024;
 static PROXY_RESOLVE_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn warm_proxy_resolver() {
@@ -23,13 +24,12 @@ fn default_mode() -> String {
     "dropbox_api".into()
 }
 
-fn default_remote_path() -> String {
-    "/luminadesk-sync.json".into()
+fn default_local_folder(environment: EnvironmentKind) -> String {
+    format!("~/Dropbox/{}", environment.dropbox_folder_name())
 }
 
-fn default_local_folder() -> String {
-    "~/Dropbox/LuminaDesk".into()
-}
+const ISOLATED_ENVIRONMENTS: [EnvironmentKind; 2] =
+    [EnvironmentKind::Development, EnvironmentKind::Staging];
 
 fn default_true() -> bool {
     true
@@ -38,6 +38,9 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncConfig {
+    // The desktop App ID is authoritative, never a disk or IPC field.
+    #[serde(skip)]
+    environment: EnvironmentKind,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_mode")]
@@ -50,9 +53,9 @@ pub struct SyncConfig {
     pub refresh_token: String,
     #[serde(default)]
     pub token_expires_at: i64,
-    #[serde(default = "default_remote_path")]
+    #[serde(default)]
     pub remote_path: String,
-    #[serde(default = "default_local_folder")]
+    #[serde(default)]
     pub local_folder: String,
     #[serde(default = "default_true")]
     pub auto_sync_on_finish: bool,
@@ -64,17 +67,18 @@ pub struct SyncConfig {
     pub last_sync_status: Option<String>,
 }
 
-impl Default for SyncConfig {
-    fn default() -> Self {
+impl SyncConfig {
+    fn defaults(environment: EnvironmentKind) -> Self {
         Self {
+            environment,
             enabled: false,
             mode: default_mode(),
             app_key: String::new(),
             access_token: String::new(),
             refresh_token: String::new(),
             token_expires_at: 0,
-            remote_path: default_remote_path(),
-            local_folder: default_local_folder(),
+            remote_path: environment.dropbox_file().into(),
+            local_folder: default_local_folder(environment),
             auto_sync_on_finish: true,
             device_id: format!("lumina-{}-{:x}", std::env::consts::OS, store::now_millis() & 0xffff_ffff),
             last_sync_at: None,
@@ -86,6 +90,11 @@ impl Default for SyncConfig {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncConfigPublic {
+    pub environment: &'static str,
+    pub default_remote_path: &'static str,
+    pub default_local_folder: String,
+    pub target_issue: Option<String>,
+    pub folder_v2_seed_present: Option<bool>,
     pub enabled: bool,
     pub mode: String,
     pub app_key: String,
@@ -101,8 +110,21 @@ pub struct SyncConfigPublic {
 
 impl From<&SyncConfig> for SyncConfigPublic {
     fn from(cfg: &SyncConfig) -> Self {
+        let (target_issue, folder_v2_seed_present) = if cfg.mode == "dropbox_folder" {
+            match validate_folder(&cfg.local_folder, cfg.environment) {
+                Ok(root) => (None, Some(folder_sync::seed_present(&root))),
+                Err(error) => (Some(error), None),
+            }
+        } else {
+            (cfg.validate_target().err(), None)
+        };
         Self {
-            enabled: cfg.enabled,
+            environment: cfg.environment.name(),
+            default_remote_path: cfg.environment.dropbox_file(),
+            default_local_folder: default_local_folder(cfg.environment),
+            enabled: cfg.enabled && target_issue.is_none(),
+            target_issue,
+            folder_v2_seed_present,
             mode: cfg.mode.clone(),
             app_key: cfg.app_key.clone(),
             has_access_token: !cfg.access_token.trim().is_empty(),
@@ -140,6 +162,8 @@ pub struct PkceStartResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncBundle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    environment: Option<String>,
     pub app: String,
     pub schema_version: u32,
     pub synced_at: i64,
@@ -239,16 +263,32 @@ pub struct SyncManager {
 }
 
 impl SyncManager {
-    pub fn load(data_dir: &Path) -> Self {
+    pub fn load(data_dir: &Path, environment: EnvironmentKind) -> Self {
         let path = config_file_path(data_dir);
         let mut config = fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<SyncConfig>(&s).ok())
-            .unwrap_or_default();
+            .unwrap_or_else(|| SyncConfig::defaults(environment));
+        config.environment = environment;
+        let missing_saved_target = if config.mode == "dropbox_folder" {
+            config.local_folder.trim().is_empty()
+        } else {
+            config.remote_path.trim().is_empty()
+        };
         if config.device_id.trim().is_empty() {
-            config.device_id = SyncConfig::default().device_id;
+            config.device_id = SyncConfig::defaults(environment).device_id;
         }
-        config.remote_path = normalize_dropbox_path(&config.remote_path);
+        if let Ok(path) = validate_remote(&config.remote_path, environment) {
+            config.remote_path = path;
+        }
+        if config.local_folder.trim().is_empty() {
+            config.local_folder = default_local_folder(environment);
+        }
+        // Preserve the old configured destination for inspection, but never
+        // use it or silently switch an already enabled job to a new location.
+        if config.validate_target().is_err() || (missing_saved_target && environment != EnvironmentKind::Production) {
+            config.enabled = false;
+        }
         Self {
             config,
             pending_pkce: None,
@@ -262,56 +302,73 @@ impl SyncManager {
         }
     }
 
-    pub fn apply_patch(&mut self, data_dir: &Path, patch: SyncConfigPatch) -> SyncConfigPublic {
+    pub fn apply_patch(
+        &mut self,
+        data_dir: &Path,
+        patch: SyncConfigPatch,
+    ) -> Result<SyncConfigPublic, String> {
+        let mut next = self.config.clone();
+        let mut reset_pkce = false;
         if let Some(enabled) = patch.enabled {
-            self.config.enabled = enabled;
+            next.enabled = enabled;
         }
         if let Some(mode) = patch.mode {
-            if mode == "dropbox_api" || mode == "dropbox_folder" {
-                if mode != self.config.mode {
-                    self.pending_pkce = None;
-                }
-                self.config.mode = mode;
+            if mode != "dropbox_api" && mode != "dropbox_folder" {
+                return Err("不支持的 Dropbox 同步方式".into());
             }
+            reset_pkce |= mode != next.mode;
+            next.mode = mode;
         }
         if let Some(app_key) = patch.app_key {
             let app_key = app_key.trim();
-            if app_key != self.config.app_key {
-                self.pending_pkce = None;
-                self.config.app_key = app_key.to_string();
-            }
+            reset_pkce |= app_key != next.app_key;
+            next.app_key = app_key.into();
         }
         if let Some(token) = patch.access_token {
             let trimmed = token.trim();
             if !trimmed.is_empty() {
-                self.config.access_token = trimmed.to_string();
-                self.config.token_expires_at = 0;
-                self.pending_pkce = None;
+                next.access_token = trimmed.to_string();
+                next.token_expires_at = 0;
+                reset_pkce = true;
             }
         }
         if patch.clear_auth.unwrap_or(false) {
-            self.pending_pkce = None;
-            self.config.access_token.clear();
-            self.config.refresh_token.clear();
-            self.config.token_expires_at = 0;
+            reset_pkce = true;
+            next.access_token.clear();
+            next.refresh_token.clear();
+            next.token_expires_at = 0;
         }
         if let Some(remote_path) = patch.remote_path {
-            self.config.remote_path = normalize_dropbox_path(&remote_path);
+            next.remote_path = validate_remote(&remote_path, next.environment)?;
         }
         if let Some(local_folder) = patch.local_folder {
             let trimmed = local_folder.trim();
-            if !trimmed.is_empty() {
-                self.config.local_folder = trimmed.to_string();
-            }
+            let cleaned = if trimmed.is_empty() {
+                default_local_folder(next.environment)
+            } else {
+                trimmed.to_string()
+            };
+            validate_folder(&cleaned, next.environment)?;
+            next.local_folder = cleaned;
         }
         if let Some(auto) = patch.auto_sync_on_finish {
-            self.config.auto_sync_on_finish = auto;
+            next.auto_sync_on_finish = auto;
         }
-        self.save(data_dir);
-        SyncConfigPublic::from(&self.config)
+        if next.enabled {
+            next.validate_target()?;
+        }
+        let json = serde_json::to_vec_pretty(&next).map_err(|error| error.to_string())?;
+        fs::write(config_file_path(data_dir), json)
+            .map_err(|error| format!("无法保存 Dropbox 同步设置: {error}"))?;
+        self.config = next;
+        if reset_pkce {
+            self.pending_pkce = None;
+        }
+        Ok(SyncConfigPublic::from(&self.config))
     }
 
     pub fn start_pkce(&mut self, app_key: &str) -> Result<PkceStartResult, String> {
+        validate_remote(&self.config.remote_path, self.config.environment)?;
         let clean_key = app_key.trim();
         if clean_key.is_empty() {
             return Err("请先填写 Dropbox App Key".into());
@@ -333,6 +390,7 @@ impl SyncManager {
         code: &str,
         explicit_verifier: Option<&str>,
     ) -> Result<PkceExchange, String> {
+        validate_remote(&self.config.remote_path, self.config.environment)?;
         let code = code.trim();
         if code.is_empty() {
             return Err("请输入从 Dropbox 页面复制的授权码".into());
@@ -371,6 +429,7 @@ impl SyncManager {
             .saturating_add(tokens.expires_in.saturating_mul(1000));
         next.enabled = true;
         next.mode = "dropbox_api".into();
+        next.validate_target()?;
 
         let json = serde_json::to_vec_pretty(&next).map_err(|error| error.to_string())?;
         fs::write(config_file_path(data_dir), json)
@@ -403,7 +462,8 @@ impl SyncManager {
 
 impl SyncConfig {
     pub fn matches_sync_target(&self, original: &Self) -> bool {
-        self.enabled == original.enabled
+        self.environment == original.environment
+            && self.enabled == original.enabled
             && self.mode == original.mode
             && if self.mode == "dropbox_folder" {
                 self.local_folder == original.local_folder
@@ -414,6 +474,14 @@ impl SyncConfig {
                     && self.refresh_token == original.refresh_token
                     && self.token_expires_at == original.token_expires_at
             }
+    }
+
+    fn validate_target(&self) -> Result<(), String> {
+        if self.mode == "dropbox_folder" {
+            validate_folder(&self.local_folder, self.environment).map(drop)
+        } else {
+            validate_remote(&self.remote_path, self.environment).map(drop)
+        }
     }
 
     fn ensure_valid_token(&mut self) -> Result<String, String> {
@@ -468,62 +536,35 @@ impl SyncConfig {
         conn: &mut Connection,
         check_current: impl Fn() -> Result<(), String>,
     ) -> Result<SyncResult, String> {
+        self.validate_target()?;
         check_current()?;
         if self.mode == "dropbox_folder" {
-            self.sync_via_local_folder(conn, &check_current)
+            self.sync_via_local_folder(conn, FolderMode::Sync, &check_current)
         } else {
             self.sync_via_dropbox_api(data_dir, conn, &check_current)
         }
     }
 
+    pub(crate) fn migrate_local_folder(
+        &self,
+        conn: &mut Connection,
+        expected_folder: &str,
+        check_current: impl Fn() -> Result<(), String>,
+    ) -> Result<SyncResult, String> {
+        if self.mode != "dropbox_folder" || self.local_folder != expected_folder {
+            return Err("同步目录已更改，请重新确认迁移目标".into());
+        }
+        self.sync_via_local_folder(conn, FolderMode::Migrate, &check_current)
+    }
+
     fn sync_via_local_folder(
         &self,
         conn: &mut Connection,
+        mode: FolderMode,
         check_current: &impl Fn() -> Result<(), String>,
     ) -> Result<SyncResult, String> {
-        let folder = expand_tilde(&self.local_folder);
-        fs::create_dir_all(&folder)
-            .map_err(|e| format!("无法访问本地同步目录 {}: {e}", folder.display()))?;
-        let file_path = folder.join("luminadesk-sync.json");
-
-        let remote_bundle: Option<SyncBundle> = if file_path.exists() {
-            let text = read_bounded_string(&file_path, MAX_SYNC_BUNDLE_BYTES, "同步文件")?;
-            Some(
-                serde_json::from_str::<SyncBundle>(&text)
-                    .map_err(|e| format!("同步文件 JSON 格式损坏: {e}"))?,
-            )
-        } else {
-            None
-        };
-
-        check_current()?;
-        let (pulled_sessions, pulled_todos) = if let Some(bundle) = &remote_bundle {
-            store::merge_sync_data(conn, &bundle.sessions, &bundle.todos)?
-        } else {
-            (0, 0)
-        };
-
-        let (merged_bundle, payload) = build_clean_export_bundle(&self.device_id, conn)?;
-        check_current()?;
-        let tmp_path = folder.join(".luminadesk-sync.json.tmp");
-        fs::write(&tmp_path, &payload).map_err(|e| format!("写入同步文件失败: {e}"))?;
-        fs::rename(&tmp_path, &file_path).map_err(|e| format!("原子更新同步文件失败: {e}"))?;
-
-        let active_todos = merged_bundle.todos.iter().filter(|t| !t.deleted).count();
-        let message = format!(
-            "已同步至本地目录 · 合并 +{} 段学习 / +{} 项待办（已排除视频）",
-            pulled_sessions, pulled_todos
-        );
-        Ok(SyncResult {
-            ok: true,
-            synced_at: merged_bundle.synced_at,
-            pulled_sessions,
-            pulled_todos,
-            total_sessions: merged_bundle.sessions.len(),
-            total_todos: active_todos,
-            payload_bytes: payload.len(),
-            message,
-        })
+        let folder = validate_folder(&self.local_folder, self.environment)?;
+        folder_sync::sync(&folder, conn, self.environment, mode, check_current)
     }
 
     fn sync_via_dropbox_api(
@@ -532,141 +573,77 @@ impl SyncConfig {
         conn: &mut Connection,
         check_current: &impl Fn() -> Result<(), String>,
     ) -> Result<SyncResult, String> {
+        let remote_path = validate_remote(&self.remote_path, self.environment)?;
+        check_current()?;
         let token = self.ensure_valid_token()?;
+        let mut endpoint = CurlDropbox::new(&token, &remote_path, data_dir);
+        sync_dropbox_revisions(conn, &self.device_id, self.environment, &mut endpoint, check_current)
+    }
+}
+
+const MAX_DROPBOX_UPLOAD_ATTEMPTS: usize = 3;
+
+fn sync_dropbox_revisions(
+    conn: &mut Connection,
+    device_id: &str,
+    environment: EnvironmentKind,
+    endpoint: &mut impl DropboxFiles,
+    check_current: &impl Fn() -> Result<(), String>,
+) -> Result<SyncResult, String> {
+    let mut pulled_sessions = 0;
+    let mut pulled_todos = 0;
+    let mut saw_remote_file = false;
+    for attempt in 1..=MAX_DROPBOX_UPLOAD_ATTEMPTS {
         check_current()?;
-        let remote_path = normalize_dropbox_path(&self.remote_path);
-
-        // 1. Download remote bundle if it already exists
-        let dl_arg = serde_json::json!({ "path": remote_path }).to_string();
-        let tmp_dl = data_dir.join(".dropbox-download.tmp");
-        let _ = fs::remove_file(&tmp_dl);
-
-        let max_dl_str = MAX_SYNC_BUNDLE_BYTES.to_string();
-        let dl_out = dropbox_curl(DROPBOX_DOWNLOAD_URL, "25")?
-            .args([
-                "--max-filesize",
-                &max_dl_str,
-                "-o",
-                tmp_dl.to_str().unwrap_or("/tmp/lumina-dbx-dl.tmp"),
-                "-w",
-                "%{http_code}",
-                "-X",
-                "POST",
-                "-H",
-                &format!("Authorization: Bearer {token}"),
-                "-H",
-                &format!("Dropbox-API-Arg: {dl_arg}"),
-            ])
-            .output()
-            .map_err(|e| format!("网络请求调用失败: {e}"))?;
-
-        let status_code = String::from_utf8_lossy(&dl_out.stdout).trim().to_string();
-        let body_bytes = if tmp_dl.exists() {
-            let res = read_bounded_bytes(&tmp_dl, MAX_SYNC_BUNDLE_BYTES, "远端同步文件");
-            let _ = fs::remove_file(&tmp_dl);
-            res?
-        } else {
-            Vec::new()
-        };
-        check_sync_curl(&dl_out, "下载")?;
-
-        let remote_bundle: Option<SyncBundle> = if status_code == "200" {
-            Some(
-                serde_json::from_slice::<SyncBundle>(&body_bytes)
-                    .map_err(|e| format!("远端同步文件格式错误: {e}"))?,
-            )
-        } else if status_code == "409" {
-            // 409 path/not_found on initial sync is expected
-            let err_str = String::from_utf8_lossy(&body_bytes);
-            if err_str.contains("not_found") {
-                None
-            } else {
-                return Err(format!("Dropbox 下载冲突 (409): {err_str}"));
-            }
-        } else if status_code == "401" {
-            return Err("Dropbox 令牌已失效 (401)，请重新授权".into());
-        } else {
-            return Err(format!(
-                "Dropbox 下载失败 (HTTP {status_code}): {}",
-                String::from_utf8_lossy(&body_bytes)
-            ));
-        };
-
-        // 2. Merge remote into local SQLite
+        let reply = endpoint.download()?;
+        let revision = dropbox::downloaded_revision(&reply)?;
         check_current()?;
-        let (pulled_sessions, pulled_todos) = if let Some(bundle) = &remote_bundle {
-            store::merge_sync_data(conn, &bundle.sessions, &bundle.todos)?
-        } else {
-            (0, 0)
-        };
-
-        // 3. Build clean export bundle (video paths strictly stripped!) and upload
-        let (merged_bundle, payload) = build_clean_export_bundle(&self.device_id, conn)?;
-        check_current()?;
-        let mut upload = dropbox_curl(DROPBOX_UPLOAD_URL, "25")?;
-        let tmp_up = data_dir.join(".dropbox-upload.tmp");
-        fs::write(&tmp_up, &payload).map_err(|e| e.to_string())?;
-
-        let up_arg = serde_json::json!({
-            "path": remote_path,
-            "mode": "overwrite",
-            "autorename": false,
-            "mute": true
-        })
-        .to_string();
-
-        let up_out = upload
-            .args([
-                "-w",
-                "\n%{http_code}",
-                "-X",
-                "POST",
-                "-H",
-                &format!("Authorization: Bearer {token}"),
-                "-H",
-                &format!("Dropbox-API-Arg: {up_arg}"),
-                "-H",
-                "Content-Type: application/octet-stream",
-                "--data-binary",
-                &format!("@{}", tmp_up.display()),
-            ])
-            .output()
-            .map_err(|e| format!("Dropbox 上传请求失败: {e}"));
-        let _ = fs::remove_file(&tmp_up);
-        let up_out = up_out?;
-        check_sync_curl(&up_out, "上传")?;
-
-        let up_text = String::from_utf8_lossy(&up_out.stdout);
-        let mut lines: Vec<&str> = up_text.lines().collect();
-        let up_code = lines.pop().unwrap_or_default().trim();
-        if up_code != "200" {
-            return Err(format!(
-                "Dropbox 上传失败 (HTTP {up_code}): {}",
-                lines.join(" ")
-            ));
+        if revision.is_some() {
+            saw_remote_file = true;
+            let bundle = parse_bundle(&reply.body, environment)?;
+            let (sessions, todos) = store::merge_sync_data(conn, &bundle.sessions, &bundle.todos)?;
+            pulled_sessions += sessions;
+            pulled_todos += todos;
+        } else if saw_remote_file {
+            return Err("Dropbox 同步文件在同步过程中被删除，未重新创建；请核对目标后重试".into());
         }
 
-        let active_todos = merged_bundle.todos.iter().filter(|t| !t.deleted).count();
-        let download_summary = if pulled_sessions == 0 && pulled_todos == 0 {
-            "本次没有需要从云端合并到本机的变更。".to_string()
-        } else {
-            format!("本次从云端合并到本机的变更涉及 {pulled_sessions} 段专注记录和 {pulled_todos} 项待办。")
-        };
-        let total_sessions = merged_bundle.sessions.len();
-        let message = format!(
-            "Dropbox 同步成功。{download_summary}已上传合并后的同步文件，其中有 {total_sessions} 段专注记录和 {active_todos} 项未删除待办。录像保存在本机。"
-        );
-        Ok(SyncResult {
-            ok: true,
-            synced_at: merged_bundle.synced_at,
-            pulled_sessions,
-            pulled_todos,
-            total_sessions,
-            total_todos: active_todos,
-            payload_bytes: payload.len(),
-            message,
-        })
+        // Rebuild from a fresh, consistent local snapshot on every attempt.
+        // A user may have saved a newer local change while the request ran.
+        let snapshot = conn.transaction().map_err(|error| error.to_string())?;
+        let (merged_bundle, payload) = build_clean_export_bundle(device_id, &snapshot, environment)?;
+        snapshot.commit().map_err(|error| error.to_string())?;
+        if payload.len() > MAX_SYNC_BUNDLE_BYTES {
+            return Err("Dropbox 本地同步包超过 32 MB，未上传任何内容".into());
+        }
+
+        check_current()?;
+        match dropbox::classify_upload(&endpoint.upload(revision.as_deref(), &payload)?)? {
+            UploadOutcome::Committed => {
+                let active_todos = merged_bundle.todos.iter().filter(|todo| !todo.deleted).count();
+                let total_sessions = merged_bundle.sessions.len();
+                let retry_note = if attempt > 1 { " 已处理其他设备的并发更新。" } else { "" };
+                let message = format!(
+                    "Dropbox 同步成功。合并 {pulled_sessions} 条专注变更、{pulled_todos} 条待办变更；云端现在有 {total_sessions} 段记录、{active_todos} 项待办。录像仅保存在本机。{retry_note}"
+                );
+                return Ok(SyncResult {
+                    ok: true,
+                    synced_at: merged_bundle.synced_at,
+                    pulled_sessions,
+                    pulled_todos,
+                    total_sessions,
+                    total_todos: active_todos,
+                    payload_bytes: payload.len(),
+                    message,
+                });
+            }
+            UploadOutcome::RevisionConflict if attempt == MAX_DROPBOX_UPLOAD_ATTEMPTS => {
+                return Err("Dropbox 同步文件仍在被其他设备更新，已停止重试；本地记录仍保留，可稍后再同步".into());
+            }
+            UploadOutcome::RevisionConflict => endpoint.wait_before_retry(attempt),
+        }
     }
+    unreachable!("an upload must commit or hit its retry limit")
 }
 
 fn dropbox_curl(url: &str, max_time: &str) -> Result<Command, String> {
@@ -712,20 +689,20 @@ pub(crate) fn proxy_curl(url: &str, max_time: &str) -> Result<Command, String> {
     Ok(curl)
 }
 
-fn check_sync_curl(output: &std::process::Output, stage: &str) -> Result<(), String> {
+pub(crate) fn check_sync_curl(output: &std::process::Output, stage: &str) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else if output.status.code() == Some(28) {
         Err(format!("Dropbox {stage}超时，请检查网络后重试"))
     } else if output.status.code() == Some(63) {
-        Err(format!("Dropbox {stage}文件超过体积上限（32 MB）"))
+        Err(format!("Dropbox {stage}文件响应超过允许的体积上限"))
     } else {
         let detail = String::from_utf8_lossy(&output.stderr);
         Err(format!("Dropbox {stage}失败: {}", detail.trim()))
     }
 }
 
-fn read_bounded_bytes(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
     let file = fs::File::open(path).map_err(|e| format!("读取{label}失败: {e}"))?;
     if let Ok(meta) = file.metadata() {
         if meta.len() > max_bytes as u64 {
@@ -742,14 +719,10 @@ fn read_bounded_bytes(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<
     Ok(buf)
 }
 
-fn read_bounded_string(path: &Path, max_bytes: usize, label: &str) -> Result<String, String> {
-    let bytes = read_bounded_bytes(path, max_bytes, label)?;
-    String::from_utf8(bytes).map_err(|e| format!("{label}不是有效的 UTF-8 文本: {e}"))
-}
-
 pub fn build_clean_export_bundle(
     device_id: &str,
     conn: &Connection,
+    environment: EnvironmentKind,
 ) -> Result<(SyncBundle, Vec<u8>), String> {
     let mut sessions = store::list_sessions(conn)?;
     for session in &mut sessions {
@@ -759,6 +732,9 @@ pub fn build_clean_export_bundle(
     let todos = store::list_todos(conn, true)?;
     let synced_at = store::now_millis();
     let bundle = SyncBundle {
+        // Official bundles retain the legacy format so older versions can
+        // still sync with this version.
+        environment: (environment != EnvironmentKind::Production).then(|| environment.name().into()),
         app: "LuminaDesk".into(),
         schema_version: 2,
         synced_at,
@@ -775,21 +751,95 @@ fn config_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join("sync-config.json")
 }
 
-fn normalize_dropbox_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return default_remote_path();
+pub(crate) fn parse_bundle(bytes: &[u8], environment: EnvironmentKind) -> Result<SyncBundle, String> {
+    let bundle: SyncBundle = serde_json::from_slice(bytes)
+        .map_err(|error| format!("同步文件格式错误: {error}"))?;
+    let bundle_environment = bundle.environment.as_deref().unwrap_or("production");
+    if bundle_environment != environment.name() {
+        return Err(format!("同步文件属于 {bundle_environment} 环境，已停止合并和写入"));
     }
-    let with_slash = if trimmed.starts_with('/') {
-        trimmed.to_string()
+    Ok(bundle)
+}
+
+fn validate_remote(raw: &str, environment: EnvironmentKind) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(environment.dropbox_file().into());
+    }
+    let components: Vec<_> = raw.split('/').filter(|part| !part.is_empty()).collect();
+    if raw.contains(['\\', '\r', '\n', '\0']) || components.iter().any(|part| matches!(*part, "." | "..")) {
+        return Err("Dropbox 远端路径不允许重定向或上级目录".into());
+    }
+    let path = if components.is_empty() {
+        "/luminadesk-sync.json".into()
     } else {
-        format!("/{trimmed}")
+        let path = format!("/{}", components.join("/"));
+        if path.to_ascii_lowercase().ends_with(".json") {
+            path
+        } else {
+            format!("{path}/luminadesk-sync.json")
+        }
     };
-    if with_slash.ends_with(".json") {
-        with_slash
-    } else {
-        format!("{}/luminadesk-sync.json", with_slash.trim_end_matches('/'))
+    if environment != EnvironmentKind::Production {
+        if path.eq_ignore_ascii_case(environment.dropbox_file()) {
+            return Ok(environment.dropbox_file().into());
+        }
+        return Err(format!("{} 仅允许使用独立的 Dropbox 路径 {}", environment.name(), environment.dropbox_file()));
     }
+    if ISOLATED_ENVIRONMENTS.iter().any(|env| path.eq_ignore_ascii_case(env.dropbox_file())) {
+        return Err("正式版不能使用开发或验收专用的 Dropbox 路径".into());
+    }
+    Ok(path)
+}
+
+fn canonical_folder(path: &Path) -> Result<PathBuf, String> {
+    match fs::canonicalize(path) {
+        Ok(canonical) => Ok(canonical),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A broken symlink is an alias, not a directory to create.
+            if fs::symlink_metadata(path).is_ok() {
+                return Err("本地 Dropbox 目录指向不存在的位置".into());
+            }
+            let parent = path.parent().ok_or("无法确定本地 Dropbox 目录")?;
+            let name = path.file_name().ok_or("Dropbox 目录无效")?;
+            Ok(canonical_folder(parent)?.join(name))
+        }
+        Err(error) => Err(format!("无法解析本地 Dropbox 目录: {error}")),
+    }
+}
+
+fn validate_folder(raw: &str, environment: EnvironmentKind) -> Result<PathBuf, String> {
+    let mut path = expand_tilde(raw);
+    if !path.is_absolute() {
+        if environment != EnvironmentKind::Production {
+            return Err("开发和验收版需要绝对路径或 ~/ 开头的专用 Dropbox 目录".into());
+        }
+        path = std::env::current_dir().map_err(|e| e.to_string())?.join(path);
+    }
+    if path.components().any(|part| part == Component::ParentDir) {
+        if environment != EnvironmentKind::Production {
+            return Err("开发和验收版的 Dropbox 目录不能包含上级目录 (..)".into());
+        }
+        // Preserve existing production aliases when they already resolve.
+        path = fs::canonicalize(&path).map_err(|e| format!("无法解析本地 Dropbox 目录: {e}"))?;
+    }
+    let canonical = canonical_folder(&path)?;
+    let is_named = |candidate: &Path, env: EnvironmentKind| {
+        candidate.file_name().and_then(|part| part.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(env.dropbox_folder_name()))
+    };
+    if environment != EnvironmentKind::Production {
+        if !is_named(&path, environment) || !is_named(&canonical, environment) {
+            return Err(format!("{} 仅允许使用名为 {} 的独立 Dropbox 目录", environment.name(), environment.dropbox_folder_name()));
+        }
+    } else if ISOLATED_ENVIRONMENTS.iter().any(|env| {
+        [path.as_path(), canonical.as_path()].into_iter().any(|candidate| {
+            candidate.ancestors().any(|ancestor| is_named(ancestor, *env))
+        })
+    }) {
+        return Err("正式版不能使用开发或验收专用的 Dropbox 目录".into());
+    }
+    Ok(canonical)
 }
 
 fn expand_tilde(path_str: &str) -> PathBuf {
@@ -944,9 +994,336 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new() -> Self {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("lumina-sync-isolation-{}-{nonce}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn patch(json: serde_json::Value) -> SyncConfigPatch {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn environment_defaults_and_remote_aliases_are_isolated() {
+        use EnvironmentKind::*;
+        let root = TempRoot::new();
+        for (env, remote, folder) in [
+            (Production, "/luminadesk-sync.json", "~/Dropbox/LuminaDesk"),
+            (Development, "/luminadesk-sync-dev.json", "~/Dropbox/LuminaDesk-Dev"),
+            (Staging, "/luminadesk-sync-staging.json", "~/Dropbox/LuminaDesk-Staging"),
+        ] {
+            let manager = SyncManager::load(&root.0, env);
+            assert_eq!(manager.config.remote_path, remote);
+            assert_eq!(manager.config.local_folder, folder);
+            assert!(!manager.config.enabled);
+        }
+        assert_eq!(validate_remote(" /WORK/data ", Production).unwrap(), "/WORK/data/luminadesk-sync.json");
+        assert_eq!(
+            validate_remote(" //LUMINADESK-SYNC-Staging.JSON/ ", Staging).unwrap(),
+            Staging.dropbox_file()
+        );
+        for target in [
+            "/luminadesk-sync.json", "/LUMINADESK-SYNC.JSON", "/luminadesk-sync-dev.json",
+            "/staging/../luminadesk-sync-staging.json", "ns:123/luminadesk-sync-staging.json",
+            "luminadesk-sync-staging.json%2f..", r"\luminadesk-sync-staging.json",
+        ] {
+            assert!(validate_remote(target, Staging).is_err(), "{target}");
+        }
+        assert!(validate_remote("//LUMINADESK-SYNC-DEV.JSON", Production).is_err());
+    }
+
+    #[test]
+    fn legacy_test_target_is_paused_and_must_be_explicitly_replaced() {
+        use EnvironmentKind::*;
+        let root = TempRoot::new();
+        let path = config_file_path(&root.0);
+        let old = r#"{"enabled":true,"remotePath":"/luminadesk-sync.json","environment":"production"}"#;
+        fs::write(&path, old).unwrap();
+        let prod = SyncManager::load(&root.0, Production);
+        assert!(prod.config.enabled);
+        assert_eq!(prod.config.remote_path, Production.dropbox_file());
+
+        let mut staging = SyncManager::load(&root.0, Staging);
+        let public = SyncConfigPublic::from(&staging.config);
+        assert!(!public.enabled);
+        assert_eq!(public.environment, "staging");
+        assert_eq!(public.remote_path, Production.dropbox_file());
+        assert!(public.target_issue.is_some());
+        assert!(staging.apply_patch(&root.0, patch(serde_json::json!({"enabled":true}))).is_err());
+        assert!(staging.start_pkce("synthetic-test-key").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+
+        let mut conn = store::open_store(&root.0.join("staging.sqlite")).unwrap();
+        let result = staging.config.sync_now(&root.0, &mut conn, || panic!("unsafe API target reached the sync worker"));
+        assert!(result.is_err());
+        let reset = staging.apply_patch(&root.0, patch(serde_json::json!({
+            "enabled":false, "remotePath":Staging.dropbox_file()
+        }))).unwrap();
+        assert!(!reset.enabled);
+        assert!(reset.target_issue.is_none());
+        assert_eq!(reset.remote_path, Staging.dropbox_file());
+    }
+
+    #[test]
+    fn local_folder_sync_rejects_production_alias_and_legacy_bundle_without_merging() {
+        use EnvironmentKind::*;
+        let root = TempRoot::new();
+        let prod = root.0.join("LuminaDesk");
+        let staging = root.0.join("LuminaDesk-Staging");
+        fs::create_dir(&prod).unwrap();
+        std::os::unix::fs::symlink(&prod, &staging).unwrap();
+        assert!(validate_folder(staging.to_str().unwrap(), Staging).is_err());
+        fs::remove_file(&staging).unwrap();
+        assert!(validate_folder(root.0.join("x/../LuminaDesk-Staging").to_str().unwrap(), Staging).is_err());
+        assert!(validate_folder(staging.to_str().unwrap(), Production).is_err());
+
+        let mut db = store::open_store(&root.0.join("qa.sqlite")).unwrap();
+        let mut config = SyncConfig::defaults(Staging);
+        config.mode = "dropbox_folder".into();
+        config.local_folder = staging.to_string_lossy().into();
+        let production_config_json = serde_json::to_vec(&config).unwrap();
+        assert!(!String::from_utf8_lossy(&production_config_json).contains(r#""environment""#));
+        let result = config.migrate_local_folder(&mut db, &config.local_folder, || Ok(())).unwrap();
+        assert!(result.ok);
+        let file = staging.join("luminadesk-sync.json");
+        assert!(!file.exists());
+        assert!(!prod.join("luminadesk-sync.json").exists());
+
+        let (_, legacy_production) = build_clean_export_bundle("prod-fixture", &db, Production).unwrap();
+        assert!(!String::from_utf8_lossy(&legacy_production).contains(r#""environment""#));
+        fs::write(&file, &legacy_production).unwrap();
+        let next = config.sync_now(&root.0, &mut db, || Ok(())).unwrap();
+        assert!(next.message.contains("未导入"));
+        assert_eq!(fs::read(&file).unwrap(), legacy_production);
+    }
+
+
+    const FILE_CONFLICT: &[u8] = br#"{"error":{".tag":"path","reason":{".tag":"conflict","conflict":{".tag":"file"}},"upload_session_id":"fixture"}}"#;
+    const NOT_FOUND: &[u8] = br#"{"error":{".tag":"path","path":{".tag":"not_found"}}}"#;
+
+    fn reply(status: u16, body: &[u8]) -> dropbox::Reply {
+        dropbox::Reply { status, headers: String::new(), body: body.to_vec() }
+    }
+
+    fn versioned(rev: &str, body: &[u8]) -> dropbox::Reply {
+        dropbox::Reply {
+            status: 200,
+            headers: format!("HTTP/2 200\r\ndropbox-api-result: {{\"rev\":\"{rev}\"}}\r\n\r\n"),
+            body: body.to_vec(),
+        }
+    }
+
+    fn todo(id: &str, title: &str, updated_at: i64, deleted: bool) -> TodoItem {
+        TodoItem {
+            id: id.into(), title: title.into(), note: String::new(), date_key: "2025-12-09".into(),
+            start_min: None, end_min: None, scene: "writing".into(), done: false, completed_at: None,
+            created_at: 1, updated_at, deleted,
+        }
+    }
+
+    fn session(id: &str) -> Session {
+        Session {
+            id: id.into(), date_key: "2025-12-09".into(), start: "09:00".into(),
+            started_at: Some(1_765_242_000_000), minutes: 20, planned: 25, scene: "writing".into(),
+            net_input: 40, delete_rate: 0.0, kpm: 20, cpm: 1, posture: 0, tag: "fixture".into(),
+            curve: vec![], timelapse_path: None, timelapse_frames: 0, timelapse_interval: 30,
+            orbit_distance: 0.0, updated_at: 50,
+        }
+    }
+
+    #[derive(Default)]
+    struct SharedRemote {
+        latest: Option<(String, Vec<u8>)>,
+        next_version: u64,
+    }
+
+    struct CompetingClient {
+        remote: std::rc::Rc<std::cell::RefCell<SharedRemote>>,
+        reads: Vec<Option<String>>,
+        writes: Vec<Option<String>>,
+        on_first_upload: Option<Box<dyn FnOnce()>>,
+    }
+
+    impl CompetingClient {
+        fn new(remote: &std::rc::Rc<std::cell::RefCell<SharedRemote>>) -> Self {
+            Self { remote: remote.clone(), reads: vec![], writes: vec![], on_first_upload: None }
+        }
+    }
+
+    impl DropboxFiles for CompetingClient {
+        fn download(&mut self) -> Result<dropbox::Reply, String> {
+            let current = self.remote.borrow();
+            self.reads.push(current.latest.as_ref().map(|(revision, _)| revision.clone()));
+            Ok(match &current.latest {
+                Some((revision, body)) => versioned(revision, body),
+                None => reply(409, NOT_FOUND),
+            })
+        }
+
+        fn upload(&mut self, revision: Option<&str>, body: &[u8]) -> Result<dropbox::Reply, String> {
+            self.writes.push(revision.map(str::to_string));
+            if let Some(interleave) = self.on_first_upload.take() {
+                interleave();
+            }
+            let mut current = self.remote.borrow_mut();
+            if current.latest.as_ref().map(|(current_rev, _)| current_rev.as_str()) != revision {
+                return Ok(reply(409, FILE_CONFLICT));
+            }
+            current.next_version += 1;
+            let new_rev = format!("{:09x}", current.next_version);
+            current.latest = Some((new_rev.clone(), body.into()));
+            Ok(reply(200, serde_json::json!({ "rev":new_rev }).to_string().as_bytes()))
+        }
+    }
+
+    #[test]
+    fn competing_updates_and_first_creates_merge_without_losing_records_or_resurrecting_deleted_todo() {
+        use std::{cell::RefCell, rc::Rc};
+        for file_exists in [false, true] {
+            let dir = TempRoot::new();
+            let a_path = dir.0.join("device-a.sqlite");
+            let mut a = store::open_store(&a_path).unwrap();
+            let mut b = store::open_store(&dir.0.join("device-b.sqlite")).unwrap();
+            store::save_session(&a, &session("session-a")).unwrap();
+            store::save_session(&b, &session("session-b")).unwrap();
+            store::upsert_todo(&a, &todo("remove-me", "原待办", 100, false)).unwrap();
+            store::upsert_todo(&b, &todo("remove-me", "删除的待办", 100, true)).unwrap();
+            store::upsert_todo(&a, &todo("edit", "A 初始修改", 200, false)).unwrap();
+            store::upsert_todo(&b, &todo("edit", "B 较旧修改", 150, false)).unwrap();
+
+            let remote = Rc::new(RefCell::new(SharedRemote::default()));
+            if file_exists {
+                let seed = store::open_store(&dir.0.join("source.sqlite")).unwrap();
+                store::save_session(&seed, &session("baseline")).unwrap();
+                let (_, body) = build_clean_export_bundle("initial", &seed, EnvironmentKind::Production).unwrap();
+                remote.borrow_mut().next_version = 1;
+                remote.borrow_mut().latest = Some(("000000001".into(), body));
+            }
+            let first_revision = remote.borrow().latest.as_ref().map(|(rev, _)| rev.clone());
+            let mut device_a = CompetingClient::new(&remote);
+            let mut device_b = CompetingClient::new(&remote);
+            let b_expected = first_revision.clone();
+            device_a.on_first_upload = Some(Box::new(move || {
+                // A has fetched and built its payload. Let B win the race
+                // using the same initial revision, then make a newer local edit on A.
+                sync_dropbox_revisions(&mut b, "b", EnvironmentKind::Production, &mut device_b, &|| Ok(())).unwrap();
+                assert_eq!(device_b.reads, vec![b_expected.clone()]);
+                assert_eq!(device_b.writes, vec![b_expected]);
+                let local = Connection::open(a_path).unwrap();
+                store::upsert_todo(&local, &todo("edit", "A 并发的新修改", 900, false)).unwrap();
+            }));
+            let result = sync_dropbox_revisions(&mut a, "a", EnvironmentKind::Production, &mut device_a, &|| Ok(())).unwrap();
+            assert!(result.ok);
+            let next_revision = format!("{:09x}", if file_exists { 2 } else { 1 });
+            assert_eq!(device_a.reads, vec![first_revision.clone(), Some(next_revision.clone())]);
+            assert_eq!(device_a.writes, vec![first_revision, Some(next_revision)]);
+            let current = remote.borrow();
+            let final_bundle = parse_bundle(&current.latest.as_ref().unwrap().1, EnvironmentKind::Production).unwrap();
+            assert_eq!(final_bundle.sessions.len(), if file_exists { 3 } else { 2 });
+            assert!(final_bundle.sessions.iter().any(|item| item.id == "session-a"));
+            assert!(final_bundle.sessions.iter().any(|item| item.id == "session-b"));
+            assert!(final_bundle.todos.iter().find(|item| item.id == "remove-me").unwrap().deleted);
+            assert_eq!(final_bundle.todos.iter().find(|item| item.id == "edit").unwrap().title, "A 并发的新修改");
+            assert_eq!(store::list_todos(&a, false).unwrap()[0].updated_at, 900);
+        }
+    }
+
+    #[derive(Default)]
+    struct ScriptedClient {
+        downloads: std::collections::VecDeque<dropbox::Reply>,
+        uploads: std::collections::VecDeque<Result<dropbox::Reply, String>>,
+        written: Vec<Option<String>>,
+    }
+
+    impl DropboxFiles for ScriptedClient {
+        fn download(&mut self) -> Result<dropbox::Reply, String> {
+            Ok(self.downloads.pop_front().expect("unexpected Dropbox download call"))
+        }
+
+        fn upload(&mut self, revision: Option<&str>, _body: &[u8]) -> Result<dropbox::Reply, String> {
+            self.written.push(revision.map(str::to_string));
+            self.uploads.pop_front().expect("unexpected Dropbox upload call")
+        }
+    }
+
+    #[test]
+    fn only_exact_missing_download_is_eligible_for_create() {
+        let dir = TempRoot::new();
+        let mut conn = store::open_store(&dir.0.join("local.sqlite")).unwrap();
+        for response in [
+            reply(401, b""),
+            reply(403, b""),
+            reply(404, b""),
+            reply(429, b""),
+            reply(409, br#"{"error_summary":"path/not_found/","error":{".tag":"path","path":{".tag":"not_file"}}}"#),
+            reply(409, br#"{"error_summary":"path/not_found/"}"#),
+            reply(200, b"{}"),
+            versioned("too-short", b"{}"),
+            versioned("000000001", b"invalid bundle"),
+        ] {
+            let mut endpoint = ScriptedClient { downloads: [response].into(), ..Default::default() };
+            assert!(sync_dropbox_revisions(&mut conn, "local", EnvironmentKind::Production, &mut endpoint, &|| Ok(())).is_err());
+            assert!(endpoint.written.is_empty());
+        }
+    }
+
+    #[test]
+    fn retries_are_bounded_and_not_used_for_other_upload_failures_or_a_deleted_remote() {
+        let dir = TempRoot::new();
+        let mut conn = store::open_store(&dir.0.join("local.sqlite")).unwrap();
+        store::save_session(&conn, &session("kept-local")).unwrap();
+        let (_, baseline) = build_clean_export_bundle("initial", &conn, EnvironmentKind::Production).unwrap();
+        let mut endpoint = ScriptedClient {
+            downloads: (1..=3).map(|version| versioned(&format!("{version:09x}"), &baseline)).collect(),
+            uploads: (0..3).map(|_| Ok(reply(409, FILE_CONFLICT))).collect(),
+            ..Default::default()
+        };
+        let err = sync_dropbox_revisions(&mut conn, "a", EnvironmentKind::Production, &mut endpoint, &|| Ok(())).unwrap_err();
+        assert!(err.contains("已停止重试"));
+        assert_eq!(endpoint.written.len(), MAX_DROPBOX_UPLOAD_ATTEMPTS);
+        assert_eq!(store::list_sessions(&conn).unwrap().len(), 1);
+
+        for failed in [
+            Ok(reply(409, br#"{"error":{".tag":"path","reason":{".tag":"conflict","conflict":"folder"}}}"#)),
+            Ok(reply(409, br#"{"error":{".tag":"path","reason":{".tag":"no_write_permission"}}}"#)),
+            Ok(reply(403, b"")),
+            Ok(reply(429, b"")),
+            Ok(reply(200, b"invalid confirmation")),
+            Err("synthetic timeout after request".into()),
+        ] {
+            let mut endpoint = ScriptedClient {
+                downloads: [versioned("000000001", &baseline)].into(),
+                uploads: [failed].into(),
+                ..Default::default()
+            };
+            assert!(sync_dropbox_revisions(&mut conn, "a", EnvironmentKind::Production, &mut endpoint, &|| Ok(())).is_err());
+            assert_eq!(endpoint.written.len(), 1);
+        }
+        let mut endpoint = ScriptedClient {
+            downloads: [versioned("000000001", &baseline), reply(409, NOT_FOUND)].into(),
+            uploads: [Ok(reply(409, FILE_CONFLICT))].into(),
+            ..Default::default()
+        };
+        assert!(sync_dropbox_revisions(&mut conn, "a", EnvironmentKind::Production, &mut endpoint, &|| Ok(())).unwrap_err().contains("未重新创建"));
+        assert_eq!(endpoint.written, vec![Some("000000001".into())]);
+    }
+
     #[test]
     fn starts_dropbox_pkce_with_a_fresh_verifier() {
-        let mut manager = SyncManager::load(Path::new("/dev/null"));
+        let mut manager = SyncManager::load(Path::new("/dev/null"), EnvironmentKind::Production);
         let first = manager.start_pkce("example-key").unwrap();
         let second = manager.start_pkce("example-key").unwrap();
 
@@ -1030,7 +1407,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut sync_a = SyncManager::load(&db_a_dir);
+        let mut sync_a = SyncManager::load(&db_a_dir, EnvironmentKind::Production);
         sync_a.apply_patch(
             &db_a_dir,
             SyncConfigPatch {
@@ -1043,15 +1420,23 @@ mod tests {
                 remote_path: None,
                 auto_sync_on_finish: Some(true),
             },
-        );
-        let res_a1 = sync_a.config.sync_now(&db_a_dir, &mut conn_a, || Ok(())).unwrap();
+        ).unwrap();
+        let before = SyncConfigPublic::from(&sync_a.config);
+        assert_eq!(before.folder_v2_seed_present, Some(false));
+        assert!(sync_a.config.migrate_local_folder(&mut conn_a, "stale-folder", || Ok(())).is_err());
+        assert!(!shared_dropbox.exists());
+        let res_a1 = sync_a.config.migrate_local_folder(&mut conn_a, &sync_a.config.local_folder, || Ok(())).unwrap();
+        assert_eq!(SyncConfigPublic::from(&sync_a.config).folder_v2_seed_present, Some(true));
         assert!(res_a1.ok);
 
         // Ensure synced file on disk contains ZERO reference to video.mp4
-        let raw_json = fs::read_to_string(shared_dropbox.join("luminadesk-sync.json")).unwrap();
+        let seed = fs::read_dir(shared_dropbox.join("LuminaDesk-Sync-V2")).unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("seed-")).unwrap();
+        let raw_json = fs::read_to_string(seed.path()).unwrap();
         assert!(!raw_json.contains("video.mp4"));
 
-        let mut sync_b = SyncManager::load(&db_b_dir);
+        let mut sync_b = SyncManager::load(&db_b_dir, EnvironmentKind::Production);
         sync_b.apply_patch(
             &db_b_dir,
             SyncConfigPatch {
@@ -1064,7 +1449,7 @@ mod tests {
                 remote_path: None,
                 auto_sync_on_finish: Some(true),
             },
-        );
+        ).unwrap();
         let res_b = sync_b.config.sync_now(&db_b_dir, &mut conn_b, || Ok(())).unwrap();
         assert_eq!(res_b.pulled_sessions, 1);
 

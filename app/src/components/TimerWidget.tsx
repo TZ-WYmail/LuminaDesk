@@ -61,6 +61,7 @@ export function TimerWidget() {
   const [state, setState] = useState<DesktopState>(DEFAULT_STATE);
   const [settings, setSettings] = useState<Settings>(() => readStoredSettings());
   const [presetsOpen, setPresetsOpen] = useState(false);
+  const [focusActionError, setFocusActionError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const dragRef = useRef<{
     pointerId: number;
@@ -253,6 +254,10 @@ export function TimerWidget() {
   };
 
   const scene = sceneById(state.scene);
+  useEffect(() => {
+    setFocusActionError(null);
+  }, [state.mode]);
+
   const isFocusing = state.mode === "focusing";
   const isResting = state.mode === "resting";
   const isIdle = state.mode === "idle";
@@ -290,7 +295,9 @@ export function TimerWidget() {
         })
       : null;
 
-  const subLabel = isFocusing
+  const subLabel = state.finishSaveFailed
+    ? "保存失败 · 点击结束重试"
+    : focusActionError ?? (isFocusing
     ? state.paused
       ? "已暂停"
       : etaLabel
@@ -306,7 +313,7 @@ export function TimerWidget() {
           : "剩余休息"
       : state.countUp
         ? "正计时"
-        : `专注时长 · ${TIMER_MODE_LABELS[timerMode]}`;
+        : `专注时长 · ${TIMER_MODE_LABELS[timerMode]}`);
 
   const flowState = resolveTimerFlowState({
     active: isFocusing,
@@ -465,6 +472,7 @@ export function TimerWidget() {
                   className="tw-start-btn"
                   onClick={() => {
                     setPresetsOpen(false);
+                    setFocusActionError(null);
                     void window.luminaDesktop?.startFocus?.(
                       {
                         durationMin: state.durationMin,
@@ -475,7 +483,7 @@ export function TimerWidget() {
                         posture: state.postureEnabled ?? true,
                       },
                       false,
-                    );
+                    )?.catch(() => setFocusActionError("无法开始 · 请检查主窗口"));
                   }}
                 >
                   <Icon name="play" size={14} />
@@ -508,6 +516,7 @@ export function TimerWidget() {
                 <button
                   type="button"
                   className="tw-act-btn"
+                  disabled={state.finishSaveFailed}
                   onClick={() => void window.luminaDesktop?.togglePause?.()}
                   title={state.paused ? "继续专注 (空格)" : "暂停专注 (空格)"}
                   aria-label={state.paused ? "继续专注" : "暂停专注"}
@@ -517,16 +526,19 @@ export function TimerWidget() {
                 <button
                   type="button"
                   className="tw-act-btn tw-act-btn--stop"
-                  onClick={() => void window.luminaDesktop?.finishFocus?.()}
-                  title="结束本轮并保存"
-                  aria-label="结束本轮并保存"
+                  onClick={() => void window.luminaDesktop?.finishFocus?.()?.catch(() => undefined)}
+                  title={state.finishSaveFailed ? "重试保存专注记录" : "结束本轮并保存"}
+                  aria-label={state.finishSaveFailed ? "重试保存专注记录" : "结束本轮并保存"}
                 >
                   <Icon name="stop" size={13} />
                 </button>
                 <button
                   type="button"
                   className="tw-act-btn tw-act-btn--cancel"
-                  onClick={() => void window.luminaDesktop?.cancelFocus?.()}
+                  onClick={() => {
+                    setFocusActionError(null);
+                    void window.luminaDesktop?.cancelFocus?.()?.catch(() => setFocusActionError("未能放弃本轮 · 请重试"));
+                  }}
                   title="放弃本轮（不保存）"
                   aria-label="放弃本轮"
                 >

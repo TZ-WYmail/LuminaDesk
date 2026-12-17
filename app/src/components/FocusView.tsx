@@ -67,7 +67,7 @@ export function FocusView({
   onCollapse?: () => void;
   onToast: (message: string) => void;
 }) {
-  const syncedMode = Boolean(externalState);
+  const syncedMode = Boolean(externalState || window.luminaDesktop?.supportsDesktopWidget);
   const scene = sceneById(externalState?.scene ?? config.scene);
   const durationSec = (externalState?.durationMin ?? config.durationMin) * 60;
   const [elapsed, setElapsed] = useState(0);
@@ -156,7 +156,9 @@ export function FocusView({
 
   const finish = useCallback(() => {
     if (syncedMode) {
-      void window.luminaDesktop?.finishFocus?.();
+      void window.luminaDesktop?.finishFocus?.()?.catch(() => {
+        onToast("专注保存失败 · 请再次点击结束重试");
+      });
       return;
     }
     if (finishedRef.current) return;
@@ -214,6 +216,7 @@ export function FocusView({
     config.timelapse,
     durationSec,
     onFinish,
+    onToast,
     production,
     syncedMode,
   ]);
@@ -799,6 +802,7 @@ export function FocusView({
             <button
               type="button"
               onClick={togglePauseAction}
+              disabled={externalState?.finishSaveFailed}
               title={paused ? "继续专注" : "暂停"}
               aria-label={paused ? "继续专注" : "暂停"}
             >
@@ -807,8 +811,8 @@ export function FocusView({
             <button
               type="button"
               onClick={finish}
-              title="结束并生成复盘"
-              aria-label="结束并生成复盘"
+              title={externalState?.finishSaveFailed ? "重试保存专注记录" : "结束并生成复盘"}
+              aria-label={externalState?.finishSaveFailed ? "重试保存专注记录" : "结束并生成复盘"}
             >
               <Icon name="stop" size={13} />
             </button>

@@ -6,6 +6,9 @@ const DROPBOX_CONSOLE_URL = "https://www.dropbox.com/developers/apps";
 const WEB_SYNC_STORAGE_KEY = "luminadesk.sync.preview";
 
 const DEFAULT_PUBLIC_CONFIG: SyncConfigPublic = {
+  environment: "preview",
+  defaultRemotePath: "/luminadesk-sync.json",
+  defaultLocalFolder: "~/Dropbox/LuminaDesk",
   enabled: false,
   mode: "dropbox_api",
   appKey: "",
@@ -49,16 +52,19 @@ export function DropboxSyncModal({
   const hasNativeSync = Boolean(api?.getSyncConfig);
 
   const [cfg, setCfg] = useState<SyncConfigPublic>(() =>
-    hasNativeSync ? DEFAULT_PUBLIC_CONFIG : readPreviewConfig(),
+    hasNativeSync
+      ? { ...DEFAULT_PUBLIC_CONFIG, defaultRemotePath: "", defaultLocalFolder: "", remotePath: "", localFolder: "" }
+      : readPreviewConfig(),
   );
   const [appKeyInput, setAppKeyInput] = useState("");
   const [authCode, setAuthCode] = useState("");
   const [pkceInfo, setPkceInfo] = useState<PkceStartResult | null>(null);
   const [manualToken, setManualToken] = useState("");
   const [showAdvancedToken, setShowAdvancedToken] = useState(false);
-  const [remotePathInput, setRemotePathInput] = useState("/luminadesk-sync.json");
-  const [localFolderInput, setLocalFolderInput] = useState("~/Dropbox/LuminaDesk");
+  const [remotePathInput, setRemotePathInput] = useState(() => cfg.remotePath);
+  const [localFolderInput, setLocalFolderInput] = useState(() => cfg.localFolder);
   const [busy, setBusy] = useState(false);
+  const [confirmedFolder, setConfirmedFolder] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<{
     tone: "ok" | "err" | "info";
     text: string;
@@ -78,8 +84,8 @@ export function DropboxSyncModal({
   const syncFromConfig = useCallback((next: SyncConfigPublic) => {
     setCfg(next);
     setAppKeyInput(next.appKey || "");
-    setRemotePathInput(next.remotePath || "/luminadesk-sync.json");
-    setLocalFolderInput(next.localFolder || "~/Dropbox/LuminaDesk");
+    setRemotePathInput(next.remotePath || next.defaultRemotePath);
+    setLocalFolderInput(next.localFolder || next.defaultLocalFolder);
     if (!hasNativeSync) {
       window.localStorage.setItem(WEB_SYNC_STORAGE_KEY, JSON.stringify(next));
     }
@@ -128,6 +134,16 @@ export function DropboxSyncModal({
     syncFromConfig(next);
     return next;
   };
+
+  const submitPatch = (patch: SyncConfigPatch) => {
+    void applyPatch(patch).then(() => setStatusBanner(null)).catch((err) => {
+      setStatusBanner({ tone: "err", text: String(err) });
+    });
+  };
+
+  const targetPatch = (): SyncConfigPatch => cfg.mode === "dropbox_api"
+    ? { remotePath: remotePathInput.trim() || cfg.defaultRemotePath }
+    : { localFolder: localFolderInput.trim() || cfg.defaultLocalFolder };
 
   const openExternal = async (url: string) => {
     if (api?.openExternalUrl) {
@@ -250,8 +266,7 @@ export function DropboxSyncModal({
     try {
       await applyPatch({
         appKey: appKeyInput.trim(),
-        remotePath: remotePathInput.trim() || "/luminadesk-sync.json",
-        localFolder: localFolderInput.trim() || "~/Dropbox/LuminaDesk",
+        ...targetPatch(),
       });
       if (api?.syncNow) {
         const res = await api.syncNow();
@@ -286,10 +301,35 @@ export function DropboxSyncModal({
     }
   };
 
+  const handleFolderMigration = async () => {
+    const folder = cfg.localFolder;
+    if (busy || !api?.migrateDropboxFolder || cfg.mode !== "dropbox_folder"
+      || !folder || confirmedFolder !== folder || localFolderInput.trim() !== folder) return;
+    setBusy(true);
+    try {
+      const result = await api.migrateDropboxFolder(folder);
+      setStatusBanner({ tone: "ok", text: result.message });
+      setConfirmedFolder(null);
+      onToast(result.message);
+      onSynced?.();
+    } catch (err) {
+      setStatusBanner({ tone: "err", text: String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const isConnected =
     cfg.mode === "dropbox_folder"
       ? Boolean(localFolderInput.trim())
       : cfg.hasRefreshToken || cfg.hasAccessToken;
+
+  const environmentLabel = {
+    preview: hasNativeSync ? "读取中" : "网页预览",
+    production: "正式",
+    development: "开发",
+    staging: "验收",
+  }[cfg.environment];
 
   return (
     <div className="overlay-scrim overlay-scrim--top" onMouseDown={onClose}>
@@ -302,7 +342,7 @@ export function DropboxSyncModal({
       >
         <header className="sync-modal__head">
           <div>
-            <span className="eyebrow">DATA SYNC · SUPER-PRODUCTIVITY STYLE</span>
+            <span className="eyebrow">数据同步 · {environmentLabel}环境</span>
             <h2>
               <Icon name="cloud" size={20} />
               Dropbox 学习数据同步
@@ -327,13 +367,28 @@ export function DropboxSyncModal({
             </div>
           </div>
 
+          {cfg.targetIssue && (
+            <div className="sync-status-box sync-status-box--err" role="status">
+              <div>
+                <b>已暂停同步：{cfg.targetIssue}</b>
+                <span>改用专用目标不会移动或导入旧数据。</span>
+                <button type="button" className="ghost-btn" disabled={busy}
+                  onClick={() => submitPatch(cfg.mode === "dropbox_api"
+                    ? { remotePath: cfg.defaultRemotePath, enabled: false }
+                    : { localFolder: cfg.defaultLocalFolder, enabled: false })}>
+                  使用当前环境默认目标
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="sync-mode-tabs" role="tablist" aria-label="Dropbox 同步方式">
             <button
               type="button"
               role="tab"
               aria-selected={cfg.mode === "dropbox_api"}
               className={cfg.mode === "dropbox_api" ? "is-active" : ""}
-              onClick={() => void applyPatch({ mode: "dropbox_api" })}
+              onClick={() => submitPatch({ mode: "dropbox_api" })}
             >
               <b>Dropbox 云端直连（推荐）</b>
               <span>Super-Productivity 同款 OAuth2 PKCE · 免装客户端</span>
@@ -343,7 +398,7 @@ export function DropboxSyncModal({
               role="tab"
               aria-selected={cfg.mode === "dropbox_folder"}
               className={cfg.mode === "dropbox_folder" ? "is-active" : ""}
-              onClick={() => void applyPatch({ mode: "dropbox_folder" })}
+              onClick={() => submitPatch({ mode: "dropbox_folder" })}
             >
               <b>本地 Dropbox 同步目录</b>
               <span>适合已安装 Dropbox 桌面客户端 · 零配置授权</span>
@@ -394,7 +449,7 @@ export function DropboxSyncModal({
                       onChange={(e) => setAppKeyInput(e.target.value)}
                       onBlur={() => {
                         if (appKeyInput.trim() !== cfg.appKey) {
-                          void applyPatch({ appKey: appKeyInput.trim() });
+                          submitPatch({ appKey: appKeyInput.trim() });
                         }
                       }}
                     />
@@ -445,7 +500,7 @@ export function DropboxSyncModal({
                         type="button"
                         className="text-btn"
                         onClick={() => {
-                          void applyPatch({ clearAuth: true, enabled: false });
+                          submitPatch({ clearAuth: true, enabled: false });
                           onToast("已清除本地 Dropbox 授权凭证");
                         }}
                       >
@@ -515,11 +570,12 @@ export function DropboxSyncModal({
                       value={remotePathInput}
                       onChange={(e) => setRemotePathInput(e.target.value)}
                       onBlur={() =>
-                        void applyPatch({
-                          remotePath: remotePathInput.trim() || "/luminadesk-sync.json",
+                        submitPatch({
+                          remotePath: remotePathInput.trim() || cfg.defaultRemotePath,
                         })
                       }
-                      placeholder="/luminadesk-sync.json"
+                      placeholder={cfg.defaultRemotePath}
+                      readOnly={cfg.environment === "development" || cfg.environment === "staging"}
                     />
                   </div>
                 </div>
@@ -532,23 +588,47 @@ export function DropboxSyncModal({
                 <div className="sync-step__body">
                   <h3>指定本地 Dropbox 同步文件夹</h3>
                   <p className="sync-step__desc">
-                    如果你已安装官方 Dropbox 桌面同步客户端，LuminaDesk 会将脱敏学习数据与待办双向合并写入该目录下的{" "}
-                    <code>luminadesk-sync.json</code>（不含任何视频数据），由 Dropbox 客户端在后台同步到多台电脑。
+                    新版只写入 <code>LuminaDesk-Sync-V2</code> 中的独立快照（不含视频）。
+                    首次启用须在一台设备迁移；其他新版设备等待 Dropbox 下载后，直接点击「立即同步」。旧文件不会被覆盖或删除。
                   </p>
                   <div className="sync-input-row">
                     <input
                       type="text"
                       className="sync-input"
                       value={localFolderInput}
-                      onChange={(e) => setLocalFolderInput(e.target.value)}
+                      onChange={(e) => {
+                        setLocalFolderInput(e.target.value);
+                        setConfirmedFolder(null);
+                      }}
                       onBlur={() =>
-                        void applyPatch({
-                          localFolder: localFolderInput.trim() || "~/Dropbox/LuminaDesk",
+                        submitPatch({
+                          localFolder: localFolderInput.trim() || cfg.defaultLocalFolder,
                         })
                       }
-                      placeholder="~/Dropbox/LuminaDesk"
+                      placeholder={cfg.defaultLocalFolder}
                     />
                   </div>
+                  {api?.migrateDropboxFolder && cfg.folderV2SeedPresent === false && (
+                    <>
+                      <label className="sync-step__desc">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(cfg.localFolder && confirmedFolder === cfg.localFolder)}
+                          onChange={(event) => setConfirmedFolder(event.target.checked ? cfg.localFolder : null)}
+                        />
+                        我已停止旧设备对这个目录的同步，并选择本机作为首台迁移设备。
+                      </label>
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        disabled={busy || Boolean(cfg.targetIssue) || !cfg.localFolder
+                          || confirmedFolder !== cfg.localFolder || localFolderInput.trim() !== cfg.localFolder}
+                        onClick={() => void handleFolderMigration()}
+                      >
+                        启用 V2 并迁移旧文件
+                      </button>
+                    </>
+                  )}
                 </div>
               </section>
             </div>
@@ -562,7 +642,7 @@ export function DropboxSyncModal({
               </div>
               <Toggle
                 checked={cfg.enabled}
-                onChange={(enabled) => void applyPatch({ enabled })}
+                onChange={(enabled) => submitPatch({ enabled })}
                 label="启用 Dropbox 数据同步"
               />
             </div>
@@ -573,7 +653,7 @@ export function DropboxSyncModal({
               </div>
               <Toggle
                 checked={cfg.autoSyncOnFinish}
-                onChange={(autoSyncOnFinish) => void applyPatch({ autoSyncOnFinish })}
+                onChange={(autoSyncOnFinish) => submitPatch({ autoSyncOnFinish })}
                 label="每轮专注完成后自动同步"
               />
             </div>
